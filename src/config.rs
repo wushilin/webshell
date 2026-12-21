@@ -49,6 +49,9 @@ pub struct Network {
     /// Mark the session cookie `Secure` (set this when served over HTTPS).
     /// Implied by an `https://` public_base_url.
     pub cookie_secure: bool,
+    /// Immediate TCP peers allowed to supply PROXY v1/v2 metadata. Entries
+    /// are IP addresses or CIDRs; an empty list leaves the listener unchanged.
+    pub trusted_proxies: Vec<String>,
 }
 
 impl Default for Network {
@@ -59,6 +62,7 @@ impl Default for Network {
             allowed_origins: Vec::new(),
             strict_origin: false,
             cookie_secure: false,
+            trusted_proxies: Vec::new(),
         }
     }
 }
@@ -349,6 +353,8 @@ pub struct Config {
     pub session_ttl: Duration,
     pub session_path: Option<std::path::PathBuf>,
     pub cookie_secure: bool,
+    /// Parsed at startup; only these immediate TCP peers may send PROXY data.
+    pub trusted_proxies: Vec<ipnet::IpNet>,
     /// Origins accepted on top of the request's own Host: the configured
     /// extras plus public_base_url. Normalized — no path, no trailing slash —
     /// and each entry is either a full origin ("https://a.b", scheme must
@@ -412,6 +418,22 @@ impl Config {
             || public_base_url
                 .as_deref()
                 .is_some_and(|u| u.to_ascii_lowercase().starts_with("https://"));
+
+        let trusted_proxies = s
+            .network
+            .trusted_proxies
+            .iter()
+            .filter_map(|entry| match entry.trim().parse::<std::net::IpAddr>() {
+                Ok(ip) => Some(ipnet::IpNet::from(ip)),
+                Err(_) => match entry.trim().parse::<ipnet::IpNet>() {
+                    Ok(net) => Some(net),
+                    Err(_) => {
+                    tracing::error!("ignoring invalid network.trusted_proxies entry {entry:?}");
+                    None
+                    }
+                },
+            })
+            .collect();
 
         // Additive: the configured extras and the public base URL both just
         // widen what the Host fallback already allows.
@@ -518,6 +540,7 @@ impl Config {
             session_ttl: Duration::from_secs(s.auth.session_ttl_secs.max(60)),
             session_path: s.auth.session_path.map(Into::into),
             cookie_secure,
+            trusted_proxies,
             allowed_origins,
             strict_origin: s.network.strict_origin,
             ws_message_limit,
@@ -734,6 +757,36 @@ mod tests {
         assert!(with_base("HTTPS://shell.example.com"));
         assert!(!with_base("http://127.0.0.1:8080"));
         assert!(!Config::from_settings(Settings::default()).cookie_secure);
+    }
+
+    #[test]
+    fn trusted_proxy_addresses_and_cidrs_are_parsed() {
+        let cfg = Config::from_settings(Settings {
+            network: Network {
+                trusted_proxies: vec!["127.0.0.1".into(), "2001:db8::/32".into()],
+                ..Network::default()
+            },
+            ..Settings::default()
+        });
+        let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let v6: std::net::IpAddr = "2001:db8::1".parse().unwrap();
+        assert!(cfg.trusted_proxies.iter().any(|n| n.contains(&loopback)));
+        assert!(cfg.trusted_proxies.iter().any(|n| n.contains(&v6)));
+    }
+
+    #[test]
+    fn no_proxy_is_trusted_by_default_and_bad_entries_are_dropped() {
+        assert!(Config::from_settings(Settings::default()).trusted_proxies.is_empty());
+        let cfg = Config::from_settings(Settings {
+            network: Network {
+                trusted_proxies: ["nonsense", "", "10.0.0.0/33", "10.0.0.256", " 10.1.0.0/16 "]
+                    .map(String::from)
+                    .to_vec(),
+                ..Network::default()
+            },
+            ..Settings::default()
+        });
+        assert_eq!(cfg.trusted_proxies, ["10.1.0.0/16".parse().unwrap()]);
     }
 
     #[test]
