@@ -32,21 +32,39 @@
     button:disabled { background: #39414f; color: #b7bdc8; cursor: progress; }
     .error { color: #ff6b6b; font-size: .85rem; margin: .75rem 0 0; }
     .lead { color: #9aa0aa; font-size: .85rem; margin: .4rem 0 0; }
-    .or { text-align: center; color: #6b7280; font-size: .78rem; margin: 1rem 0 .2rem; }
-    button.google { background: #22262f; border: 1px solid #2c313c; }
-    button.google:hover { background: #2a2f39; }
-    .g { display: inline-block; width: 1.15rem; height: 1.15rem; line-height: 1.15rem;
-         border-radius: 50%; background: #fff; color: #4285f4; font-weight: 700;
-         text-align: center; margin-right: .5rem; vertical-align: -.15rem; }
+    form button { display: flex; align-items: center; justify-content: center; gap: .6rem; }
+    .icon { width: 1.2rem; height: 1.2rem; flex: none; fill: none; stroke: currentColor;
+            stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    .g { line-height: 1.2rem; border-radius: 50%; background: #fff; color: #4285f4;
+         font-weight: 700; font-size: .85rem; text-align: center; }
+    button.switch {
+      display: block; width: auto; margin: 1rem auto 0; padding: .25rem .5rem;
+      background: none; color: #9aa0aa; font-size: .85rem; font-weight: 400;
+    }
+    button.switch:hover { background: none; color: #e6e6e6; text-decoration: underline; }
+    [popover] {
+      width: min(90vw, 340px); box-sizing: border-box; padding: 1.5rem;
+      border: 1px solid #2c313c; border-radius: 12px; background: #1a1d24; color: #e6e6e6;
+      box-shadow: 0 20px 60px rgba(0,0,0,.6);
+    }
+    [popover]::backdrop { background: rgba(5,6,9,.65); backdrop-filter: blur(3px); }
+    h2 { font-size: 1rem; margin: 0 0 1rem; font-weight: 600; }
+    a.method {
+      display: flex; align-items: center; gap: .75rem; padding: .75rem .85rem; margin-top: .5rem;
+      border: 1px solid #2c313c; border-radius: 8px; color: inherit; font-size: .95rem;
+      text-decoration: none;
+    }
+    a.method:hover { background: #22262f; }
+    a.method[aria-current] { border-color: #4c8bf5; }
+    a.method[aria-current]::after { content: "\2713"; margin-left: auto; color: #4c8bf5; }
+    button:focus-visible, a:focus-visible { outline: 2px solid #4c8bf5; outline-offset: 2px; }
   </style>
 </head>
 <body>
   <div class="card">
     <h1>webshell</h1>
     <!--ERROR-->
-    <!--LOCALFORM-->
-    <!--OR-->
-    <!--GOOGLEFORM-->
+    <!--METHODS-->
   </div>
 </body>
 </html>

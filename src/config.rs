@@ -18,6 +18,7 @@ pub struct Settings {
     pub network: Network,
     pub auth: Auth,
     pub mfa: Mfa,
+    #[serde(skip_serializing_if = "Google::is_empty")]
     pub google: Google,
     pub terminals: TerminalSettings,
     pub sharing: Sharing,
@@ -67,14 +68,21 @@ impl Default for Network {
     }
 }
 
-/// Who may log in, and by which methods.
+/// Login sessions, and where the logins are defined.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Auth {
+    /// The file that says who may log in and how (see `authentication`).
+    /// Relative paths resolve against the config file's directory. When it
+    /// does not exist, `users`, `login_methods`, `[google]` and
+    /// `[local_passwords]` here are used instead, as before it was added.
+    pub authentication_path: String,
     /// Exactly who may log in, as `provider:subject`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub users: Vec<crate::identity::Identity>,
     /// Methods offered: "local" and/or "google". A method is only shown when
     /// it is also fully configured.
+    #[serde(skip_serializing_if = "is_default_login_methods")]
     pub login_methods: Vec<String>,
     /// Absolute login-session lifetime, seconds.
     pub session_ttl_secs: u64,
@@ -88,11 +96,20 @@ pub struct Auth {
     pub secret_base64: Option<String>,
 }
 
+fn default_login_methods() -> Vec<String> {
+    vec!["local".into()]
+}
+
+fn is_default_login_methods(methods: &[String]) -> bool {
+    methods == default_login_methods()
+}
+
 impl Default for Auth {
     fn default() -> Self {
         Auth {
+            authentication_path: DEFAULT_AUTHENTICATION.into(),
             users: Vec::new(),
-            login_methods: vec!["local".into()],
+            login_methods: default_login_methods(),
             session_ttl_secs: 8 * 3600,
             session_path: None,
             secret_base64: None,
@@ -105,7 +122,8 @@ impl Default for Auth {
 #[serde(default, deny_unknown_fields)]
 pub struct Mfa {
     /// Require a code. Users with no enrolled secret are sent through
-    /// enrollment on their next login.
+    /// enrollment on their next login. With an authentication file this is
+    /// `require_mfa` on each user instead.
     pub required: bool,
     /// Where per-identity enrollment state is kept. Relative paths resolve
     /// against the config file's directory.
@@ -151,6 +169,12 @@ pub struct Google {
     pub client_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_secret: Option<String>,
+}
+
+impl Google {
+    pub fn is_empty(&self) -> bool {
+        self.client_id.is_none() && self.client_secret.is_none()
+    }
 }
 
 /// The persistent terminal slots themselves.
@@ -242,6 +266,9 @@ impl Default for Certs {
     }
 }
 
+/// Default name of the file that defines the logins.
+pub const DEFAULT_AUTHENTICATION: &str = "authentication.toml";
+
 /// Default config filename.
 pub const DEFAULT_CONFIG: &str = "config.toml";
 
@@ -274,6 +301,14 @@ impl Settings {
         let text = std::fs::read_to_string(p)
             .map_err(|e| anyhow::anyhow!("reading config {}: {e}", p.display()))?;
         toml::from_str(&text).map_err(|e| anyhow::anyhow!("parsing config {}: {e}", p.display()))
+    }
+
+    /// The external base URL, without a trailing slash.
+    pub fn public_base(&self) -> Option<&str> {
+        self.network
+            .public_base_url
+            .as_deref()
+            .map(|u| u.trim_end_matches('/'))
     }
 
     /// A starter config. The table layout does the grouping now, so this is
@@ -317,13 +352,9 @@ impl Settings {
 /// Fully-resolved runtime configuration.
 pub struct Config {
     pub bind_addr: String,
-    /// The allowlist. Every login must match one of these exactly.
-    pub users: Vec<crate::identity::Identity>,
-    pub login_methods: Vec<crate::identity::Provider>,
-    pub local_passwords: std::collections::HashMap<String, String>,
-    pub mfa_required: bool,
-    pub google_client_id: Option<String>,
-    pub google_client_secret: Option<String>,
+    /// Who may log in, and how. Set by the caller, because loading it can fail
+    /// and `from_settings` cannot.
+    pub logins: crate::authentication::Logins,
     pub mfa_enrollment_path: std::path::PathBuf,
     /// Whether "remember this device" is offered and honoured at all.
     pub remember_device: bool,
@@ -332,7 +363,8 @@ pub struct Config {
     pub device_path: std::path::PathBuf,
     pub max_devices_per_identity: usize,
     /// The OS account every shell runs as — the user running this process.
-    /// Logins are Google identities; they all share this account.
+    /// Every login shares this account, and with it one set of terminals,
+    /// share links and display settings, all of which are keyed by this name.
     pub owner: String,
     /// The owner's home directory (from the passwd DB), for the spawned shell.
     pub owner_home: String,
@@ -376,26 +408,15 @@ impl Config {
     /// The password is stored verbatim — `localauth::verify` accepts a plaintext
     /// value, so this mode trades the config file for two environment variables.
     pub fn simple(user: &str, password: &str, bind: &str) -> Self {
-        let identity = crate::identity::Identity::new(crate::identity::Provider::Local, user);
-        let mut local_passwords = std::collections::HashMap::new();
-        local_passwords.insert(identity.to_string(), password.to_string());
-        Config::from_settings(Settings {
+        let mut config = Config::from_settings(Settings {
             network: Network {
                 bind: bind.to_string(),
                 ..Network::default()
             },
-            auth: Auth {
-                users: vec![identity],
-                login_methods: vec!["local".to_string()],
-                ..Auth::default()
-            },
-            mfa: Mfa {
-                required: false,
-                ..Mfa::default()
-            },
-            local_passwords,
             ..Settings::default()
-        })
+        });
+        config.logins = crate::authentication::Logins::simple(user, password);
+        config
     }
 
     pub fn from_settings(s: Settings) -> Self {
@@ -405,11 +426,7 @@ impl Config {
         // real passwd entry instead.
         let owner = owner_info();
 
-        let public_base_url = s
-            .network
-            .public_base_url
-            .as_deref()
-            .map(|u| u.trim_end_matches('/').to_string());
+        let public_base_url = s.public_base().map(str::to_string);
 
         // An https public_base_url says the browser arrives over TLS, even
         // when a proxy in front terminates it; a cookie sent in clear on some
@@ -459,27 +476,6 @@ impl Config {
             s.terminals.login_cmd.clone()
         };
 
-        // Parse once, at load: an unknown method name should be a startup
-        // error, not a login page that silently offers nothing.
-        let login_methods: Vec<crate::identity::Provider> = s
-            .auth
-            .login_methods
-            .iter()
-            .filter_map(|name| match name.trim().to_lowercase().as_str() {
-                "local" => Some(crate::identity::Provider::Local),
-                "google" => Some(crate::identity::Provider::Google),
-                other => {
-                    tracing::error!("unknown login method {other:?}; ignoring it");
-                    None
-                }
-            })
-            .fold(Vec::new(), |mut acc, m| {
-                if !acc.contains(&m) {
-                    acc.push(m);
-                }
-                acc
-            });
-
         let secret_base64 = env::var("WEBSHELL_SECRET").ok().or(s.auth.secret_base64);
 
         // Bounded like every other sizing knob: this buffer is retained per
@@ -505,18 +501,11 @@ impl Config {
 
         Config {
             bind_addr: s.network.bind,
-            users: s.auth.users,
-            login_methods,
-            local_passwords: s.local_passwords,
-            mfa_required: s.mfa.required,
-            google_client_id: s.google.client_id,
-            google_client_secret: s.google.client_secret,
+            logins: Default::default(),
             mfa_enrollment_path: std::path::PathBuf::from(s.mfa.enrollment_path),
-            // Trust is meaningless without a second factor to skip, so it
-            // follows `required` rather than standing on its own — otherwise
-            // turning MFA off would leave a live bypass for a check that is
-            // no longer happening.
-            remember_device: s.mfa.required && s.mfa.remember_device,
+            // Only ever consulted for an account that needs a code, so it
+            // cannot outlive the check it skips.
+            remember_device: s.mfa.remember_device,
             // Bounded like every other sizing knob: an unclamped value here is
             // an indefinite second-factor bypass one typo away.
             remember_device_window: Duration::from_secs(
@@ -547,50 +536,6 @@ impl Config {
             secret_base64,
             tls: None,
         }
-    }
-
-    /// The stored hash for a local identity, if one is configured.
-    pub fn local_password(&self, id: &crate::identity::Identity) -> Option<&str> {
-        let wanted = id.to_string();
-        self.local_passwords
-            .iter()
-            .find(|(k, _)| k.trim().to_lowercase() == wanted)
-            .map(|(_, v)| v.as_str())
-    }
-
-    /// Local login can work: enabled, and at least one local identity exists.
-    pub fn local_usable(&self) -> bool {
-        self.login_methods
-            .contains(&crate::identity::Provider::Local)
-            && self
-                .users
-                .iter()
-                .any(|u| u.provider() == crate::identity::Provider::Local)
-    }
-
-    /// Google login can work: enabled, and every piece it needs is configured.
-    pub fn google_usable(&self) -> bool {
-        self.login_methods
-            .contains(&crate::identity::Provider::Google)
-            && self.google_client_id.is_some()
-            && self.google_client_secret.is_some()
-            && self.redirect_uri().is_some()
-    }
-
-    /// Whether this identity is on the allowlist. Comparison is on the
-    /// normalized form, so capitalisation in the config cannot cause a
-    /// mysterious denial.
-    pub fn permits(&self, id: &crate::identity::Identity) -> bool {
-        self.users.contains(id)
-    }
-
-    /// Where Google should send the browser back. Derived rather than
-    /// configured: it must match what is registered in the Cloud Console, and
-    /// two sources of truth for one URL is a support burden.
-    pub fn redirect_uri(&self) -> Option<String> {
-        self.public_base_url
-            .as_ref()
-            .map(|base| format!("{base}/webshell/oauth/callback"))
     }
 }
 

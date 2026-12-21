@@ -1,3 +1,4 @@
+mod authentication;
 mod certs;
 mod config;
 mod devices;
@@ -5,8 +6,8 @@ mod enrollment;
 mod identity;
 mod localauth;
 mod oidc;
-mod pty;
 mod proxy;
+mod pty;
 mod session;
 mod share;
 mod terminals;
@@ -30,10 +31,11 @@ use base64::Engine;
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 
+use authentication::{Logins, Mfa};
 use config::{Config, Settings};
 use devices::DeviceStore;
 use enrollment::EnrollmentStore;
-use identity::Identity;
+use identity::{Identity, Provider};
 use session::SessionStore;
 use share::ShareStore;
 use terminals::Terminals;
@@ -44,6 +46,10 @@ const COOKIE_NAME: &str = "webshell_sid";
 /// browser has already passed a TOTP challenge — never that anyone is
 /// logged in.
 const DEVICE_COOKIE: &str = "webshell_td";
+
+/// How this browser last logged in, so the login page opens on that method.
+/// A convenience only: it decides what is shown, never who gets in.
+const METHOD_COOKIE: &str = "webshell_method";
 const BASE_PATH: &str = "/webshell";
 
 /// Display preferences the owner sets, mirrored to read-only viewers so their
@@ -200,7 +206,7 @@ struct AppState {
     enrollment: Arc<EnrollmentStore>,
     /// Browsers that have already passed a TOTP challenge and may skip it.
     devices: Arc<DeviceStore>,
-    /// Outbound client for the Google token exchange. Reused so TLS sessions
+    /// Outbound client for discovery and token exchanges. Reused so TLS sessions
     /// and connections are pooled across logins.
     http: reqwest::Client,
     /// One replay guard per identity. A single shared guard would let one
@@ -232,13 +238,13 @@ enum Command {
     /// WEBSHELL_PASSWORD, no MFA and no Google. WEBSHELL_BIND overrides the
     /// listen address (default 127.0.0.1:9023).
     Simple,
-    /// Write a default config file.
+    /// Write a default config file, and an authentication.toml beside it.
     Genconfig(ConfigArgs),
-    /// Load a config file and report whether it is valid.
+    /// Check a config file and its logins, as starting the server would.
     Validate(ConfigArgs),
-    /// Hash a password for a local identity, to paste into the config.
+    /// Hash a password for a local user, to paste into authentication.toml.
     Passwd {
-        /// The identity, e.g. local:alice
+        /// The user, e.g. alice
         id: String,
     },
 }
@@ -280,17 +286,24 @@ async fn main() {
     }
 }
 
-/// Hash a password and print the config line for it. The plaintext is read
+/// Hash a password and print the config block for it. The plaintext is read
 /// from stdin and never written anywhere — the operator pastes only the hash.
 fn passwd(id: &str) {
-    let identity: Identity = match id.parse() {
+    let parsed = if id.contains(':') {
+        id.parse()
+    } else if id.trim().is_empty() {
+        Err("the user is empty".to_string())
+    } else {
+        Ok(Identity::new(Provider::Local, id))
+    };
+    let identity: Identity = match parsed {
         Ok(i) => i,
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(1);
         }
     };
-    if identity.provider() != identity::Provider::Local {
+    if identity.provider() != Provider::Local {
         eprintln!("only local: identities have a webshell-managed password");
         std::process::exit(1);
     }
@@ -308,8 +321,9 @@ fn passwd(id: &str) {
     match localauth::hash(password) {
         Ok(hash) => {
             eprintln!();
-            println!("[local_passwords]");
-            println!("\"{identity}\" = \"{hash}\"");
+            println!("[[local]]");
+            println!("user = {:?}", identity.subject());
+            println!("password_hash = \"{hash}\"");
         }
         Err(e) => {
             eprintln!("{e}");
@@ -318,24 +332,62 @@ fn passwd(id: &str) {
     }
 }
 
-/// Write a default config file (refusing to clobber an existing one).
+/// Write a default config file and its authentication file, refusing to
+/// clobber either.
 fn genconfig(path: &std::path::Path) {
-    if path.exists() {
-        eprintln!("refusing to overwrite existing {}", path.display());
-        std::process::exit(1);
+    let logins = config_dir(path).join(config::DEFAULT_AUTHENTICATION);
+    for existing in [path, &logins] {
+        if existing.exists() {
+            eprintln!("refusing to overwrite existing {}", existing.display());
+            std::process::exit(1);
+        }
     }
-    match std::fs::write(path, Settings::sample_toml()) {
-        Ok(()) => println!("wrote default config to {}", path.display()),
-        Err(e) => {
+    let write = |path: &std::path::Path, text: &str| {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        // Both end up holding secrets, so neither is ever world-readable.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .and_then(|mut f| f.write_all(text.as_bytes()))
+    };
+    for (path, text) in [
+        (path, Settings::sample_toml().as_str()),
+        (&logins, authentication::SAMPLE),
+    ] {
+        if let Err(e) = write(path, text) {
             eprintln!("could not write {}: {e}", path.display());
             std::process::exit(1);
         }
     }
+    println!("wrote default config to {}", path.display());
+    println!("now say who may log in, in {}", logins.display());
 }
 
-/// Load and validate a config file, echoing the normalized settings.
+/// Where relative paths in a config file are resolved against.
+fn config_dir(config_path: &std::path::Path) -> &std::path::Path {
+    config_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+}
+
+/// Everything that can be wrong with a configuration is found here, before
+/// the server starts: a refusal with a reason, not a mystery at first login.
+fn build_config(settings: Settings, config_path: &std::path::Path) -> anyhow::Result<Config> {
+    let dir = config_dir(config_path);
+    let tls = certs::validate(&settings, dir)?;
+    let logins = Logins::load(&settings, dir)?;
+    let mut config = Config::from_settings(settings);
+    config.logins = logins;
+    certs::attach(&mut config, tls);
+    Ok(config)
+}
+
+/// Check a config file the way `run` would.
 fn validate(path: &std::path::Path) {
-    match Settings::load(Some(path)) {
+    match Settings::load(Some(path)).and_then(|s| build_config(s, path)) {
         Ok(_) => println!("OK: {} is valid", path.display()),
         Err(e) => {
             eprintln!("INVALID: {e}");
@@ -395,74 +447,14 @@ async fn run_server(config_path: &std::path::Path) {
         );
     }
 
-    // TLS-mode preconditions are checked here, at startup, for the same
-    // reason the login checks below are: a bad [certs] combination must be a
-    // refusal with a reason, not a mystery at first connect.
-    let config_dir = config_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .to_path_buf();
-    let tls = match certs::validate(&settings, &config_dir) {
-        Ok(tls) => tls,
+    let config = match build_config(settings, config_path) {
+        Ok(config) => config,
         Err(e) => {
             eprintln!("startup error: {e}");
             std::process::exit(1);
         }
     };
-    let mut config = Config::from_settings(settings);
-    certs::attach(&mut config, tls);
-
-    // Everything a login depends on is checked here, at startup, rather than
-    // discovered by the first person who tries to sign in.
-    if let Err(e) = identity::validate(&config.users) {
-        eprintln!("startup error: {e}");
-        std::process::exit(1);
-    }
-    // A method is "usable" only if it is both enabled AND configured. Listing
-    // it without the pieces it needs would show a button that cannot work.
-    let google_enabled = config.login_methods.contains(&identity::Provider::Google);
-    if !config.local_usable() && !config.google_usable() {
-        eprintln!("invalid config: No login methods possible.");
-        eprintln!("  local:  needs \"local\" in login_methods and at least one local: user");
-        eprintln!(
-            "  google: needs \"google\" in login_methods, google_client_id, \
-             google_client_secret and public_base_url"
-        );
-        std::process::exit(1);
-    }
-    if google_enabled
-        && (config.google_client_id.is_none() || config.google_client_secret.is_none())
-    {
-        eprintln!(
-            "startup error: google_client_id and google_client_secret are required \n\
-             (Cloud Console -> APIs & Services -> Credentials -> OAuth client ID -> Web application)"
-        );
-        std::process::exit(1);
-    }
-    let redirect = config.redirect_uri();
-    if google_enabled && redirect.is_none() {
-        eprintln!(
-            "startup error: public_base_url is required — it is what the Google \n\
-             redirect URI is derived from, and it must match the one registered \n\
-             in the Cloud Console"
-        );
-        std::process::exit(1);
-    }
-    if let Some(uri) = &redirect {
-        tracing::info!("google sign-in redirect URI: {uri}");
-    }
-    tracing::info!(
-        "login methods: {}",
-        config
-            .login_methods
-            .iter()
-            .map(|m| m.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    for user in &config.users {
-        tracing::info!("permitted user: {user}");
-    }
+    config.logins.log();
 
     serve(config, config_path.to_path_buf(), false).await;
 }
@@ -575,6 +567,9 @@ async fn serve(config: Config, config_path: std::path::PathBuf, simple: bool) {
         devices: devices.clone(),
         http: reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
+            // Neither discovery nor a token endpoint redirects, and following
+            // one would hand the client secret to wherever it pointed.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("building the HTTP client"),
         otp_used: Arc::new(Mutex::new(HashMap::new())),
@@ -622,8 +617,13 @@ async fn serve(config: Config, config_path: std::path::PathBuf, simple: bool) {
     let app = Router::new()
         .route("/webshell/login", get(login_page))
         .route("/webshell/login/local", post(local_login))
-        .route("/webshell/oauth/start", post(oauth_start))
-        .route("/webshell/oauth/callback", get(oauth_callback))
+        .route("/webshell/oauth/start", post(google_start))
+        .route("/webshell/oauth/start/rust-oidc", post(rust_oidc_start))
+        .route("/webshell/oauth/callback", get(google_callback))
+        .route(
+            "/webshell/oauth/callback/rust-oidc",
+            get(rust_oidc_callback),
+        )
         .route("/webshell/mfa", get(mfa_page).post(mfa_submit))
         .route("/webshell/mfa/cancel", post(mfa_cancel))
         .route("/favicon.ico", get(favicon))
@@ -879,9 +879,9 @@ fn ws_sources(headers: &HeaderMap) -> String {
 /// Styles need 'unsafe-inline': xterm injects stylesheets at runtime.
 /// `form-action` is enforced across the whole redirect chain, not just a
 /// form's immediate target. The sign-in POST goes to us, but our 303 hands the
-/// browser to Google — without naming Google here, browsers block that redirect
+/// browser to the issuer — without naming it here, browsers block that redirect
 /// silently and the button simply appears dead.
-fn csp_header(nonce: &str, ws: &str) -> String {
+fn csp_header(nonce: &str, ws: &str, form_targets: &str) -> String {
     format!(
         "default-src 'none'; \
          script-src 'self' 'nonce-{nonce}'; \
@@ -889,7 +889,7 @@ fn csp_header(nonce: &str, ws: &str) -> String {
          img-src 'self' data:; \
          font-src 'self'; \
          connect-src 'self'{ws}; \
-         form-action 'self' https://accounts.google.com; \
+         form-action 'self'{form_targets}; \
          base-uri 'none'; \
          frame-ancestors 'none'"
     )
@@ -898,6 +898,7 @@ fn csp_header(nonce: &str, ws: &str) -> String {
 /// Headers for an authenticated HTML page: no-store because the markup carries
 /// the CSRF token and username, plus the usual sniffing/framing/referrer set.
 fn html_headers(
+    state: &AppState,
     nonce: &str,
     no_store: bool,
     req_headers: &HeaderMap,
@@ -909,7 +910,11 @@ fn html_headers(
     [
         (
             CONTENT_SECURITY_POLICY,
-            csp_header(nonce, &ws_sources(req_headers)),
+            csp_header(
+                nonce,
+                &ws_sources(req_headers),
+                &state.config.logins.form_targets(),
+            ),
         ),
         (X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
         (X_FRAME_OPTIONS, "DENY".to_string()),
@@ -927,7 +932,7 @@ fn html_headers(
 
 // ---- cookie / session helpers ---------------------------------------------
 
-/// `Lax`, not `Strict`, and that is forced by the OIDC callback: Google sends
+/// `Lax`, not `Strict`, and that is forced by the OIDC callback: the issuer sends
 /// the browser back to us as a cross-site top-level navigation, and `Strict`
 /// withholds the cookie on exactly that, so the login would arrive with no
 /// session and no way to reach its own `state`/`nonce`.
@@ -965,18 +970,69 @@ fn device_cookie(state: &AppState, token: String) -> Cookie<'static> {
         .build()
 }
 
+/// Set by a completed login, never by an attempt or a mere switch. Browsers cap
+/// a cookie's life at 400 days, so that is "for ever", renewed by each login.
+fn method_cookie(state: &AppState, method: Provider) -> Cookie<'static> {
+    Cookie::build((METHOD_COOKIE, method.as_str()))
+        .path(BASE_PATH)
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .secure(state.config.cookie_secure)
+        .max_age(time::Duration::days(400))
+        .build()
+}
+
 /// Removal has to match the cookie's path, or the browser keeps the original
 /// and we "clear" nothing.
 fn cleared_device_cookie() -> Cookie<'static> {
     Cookie::build((DEVICE_COOKIE, "")).path(BASE_PATH).build()
 }
 
-/// The `enrolled_at` of an identity's current TOTP secret, or `None` if it is
-/// not enrolled. Trust records pin this, so a re-enrollment — including an
-/// operator hand-editing `enrollment.toml` — strands every older record.
-fn current_enrolled_at(state: &AppState, identity: &Identity) -> Option<u64> {
-    let record = state.enrollment.get(identity)?;
-    record.enrolled().then_some(record.enrolled_at).flatten()
+/// What an identity that has passed its first factor still has to do. The one
+/// answer to that question: a page or handler that looked at the enrollment
+/// file by itself would let a configured seed be enrolled over.
+enum SecondFactor {
+    /// Nothing more. Also the answer for an identity with no account, which
+    /// never gets this far.
+    None,
+    /// Give a code for this secret.
+    Verify {
+        secret: String,
+        /// Names the secret without revealing it. Trust records pin this, so
+        /// any change of secret strands every older record.
+        stamp: Option<u64>,
+    },
+    /// Set up an authenticator.
+    Enroll,
+}
+
+fn second_factor(state: &AppState, identity: &Identity) -> SecondFactor {
+    match state.config.logins.account(identity).map(|a| &a.mfa) {
+        None | Some(Mfa::Off) => SecondFactor::None,
+        Some(Mfa::Seed(seed)) => SecondFactor::Verify {
+            secret: seed.clone(),
+            stamp: Some(totp::stamp(seed)),
+        },
+        Some(Mfa::Enrolled) => {
+            let record = state.enrollment.get(identity).unwrap_or_default();
+            match record.mfa_secret {
+                Some(secret) => SecondFactor::Verify {
+                    secret,
+                    stamp: record.enrolled_at,
+                },
+                None => SecondFactor::Enroll,
+            }
+        }
+    }
+}
+
+/// The stamp of an identity's current TOTP secret, if it has one: what its
+/// trusted devices are bound to.
+fn current_stamp(state: &AppState, identity: &Identity) -> Option<u64> {
+    match second_factor(state, identity) {
+        SecondFactor::Verify { stamp, .. } => stamp,
+        _ => None,
+    }
 }
 
 /// The trusted-device cookie's value, if the browser presented one that the
@@ -1045,7 +1101,7 @@ fn trusted_device(
         return None;
     }
     let token = device_token(jar)?;
-    let enrolled_at = current_enrolled_at(state, identity)?;
+    let enrolled_at = current_stamp(state, identity)?;
     state.devices.authorize(
         &token,
         identity,
@@ -1102,6 +1158,21 @@ fn ensure_session(state: &AppState, jar: SignedCookieJar) -> (SignedCookieJar, S
 fn current_session(state: &AppState, jar: &SignedCookieJar) -> Option<(String, session::Session)> {
     let id = jar.get(COOKIE_NAME)?.value().to_string();
     let session = state.sessions.get(&id)?;
+    // Sessions can outlive a restart, and so a change of who may log in. One
+    // that names an account no longer allowed ends here.
+    let revoked = !session.username.is_empty()
+        && !session
+            .username
+            .parse()
+            .is_ok_and(|who| state.config.logins.account(&who).is_some());
+    if revoked {
+        tracing::warn!(
+            "ending a session of {}: no longer allowed",
+            session.username
+        );
+        state.sessions.remove(&id);
+        return None;
+    }
     Some((id, session))
 }
 
@@ -1160,10 +1231,18 @@ async fn require_auth(
 
 // ---- page handlers ---------------------------------------------------------
 
+#[derive(Deserialize)]
+struct LoginQuery {
+    /// Which method to show; anything not on offer is ignored.
+    #[serde(default)]
+    method: Option<String>,
+}
+
 async fn login_page(
     State(state): State<AppState>,
     jar: SignedCookieJar,
     headers: HeaderMap,
+    Query(q): Query<LoginQuery>,
 ) -> Response {
     if let Some((_, session)) = current_session(&state, &jar) {
         if session.authenticated {
@@ -1176,8 +1255,22 @@ async fn login_page(
     let (jar, id) = ensure_session(&state, jar);
     let csrf = state.sessions.get(&id).map(|s| s.csrf).unwrap_or_default();
     let nonce = config::random_token(16);
-    let html = render_login(&state, &csrf, &nonce, "");
-    (jar, html_headers(&nonce, true, &headers), Html(html)).into_response()
+    let methods = &state.config.logins.methods;
+    let offered = |name: &str| methods.iter().copied().find(|m| m.as_str() == name);
+    // What was asked for, else what worked here last time, else the default.
+    let last = jar.get(METHOD_COOKIE);
+    let shown = q
+        .method
+        .as_deref()
+        .and_then(offered)
+        .or_else(|| last.as_ref().and_then(|c| offered(c.value())));
+    let html = render_login(&state, &csrf, shown, "");
+    (
+        jar,
+        html_headers(&state, &nonce, true, &headers),
+        Html(html),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -1202,30 +1295,37 @@ async fn local_login(
             &state,
             &jar,
             &headers,
+            Provider::Local,
             "Your login page expired. Try again.",
         );
     };
     if !csrf_matches(&session.csrf, &form.csrf) {
         return (StatusCode::FORBIDDEN, "invalid CSRF token").into_response();
     }
-    if !state.config.local_usable() {
+    if !state.config.logins.offers(Provider::Local) {
         return (StatusCode::FORBIDDEN, "local login is disabled").into_response();
     }
 
     // Check the allowlist BEFORE spending a password check: no reason to let an
     // unlisted name drive Argon2. Unlisted names share one tarpit bucket, so
     // junk attempts never slow down an identity that exists.
-    let who = Identity::new(identity::Provider::Local, &form.username);
-    if !state.config.permits(&who) {
+    let who = Identity::new(Provider::Local, &form.username);
+    let Some(account) = state.config.logins.account(&who) else {
         state.login_guard.enter(UNLISTED_BUCKET).await.failed();
         tracing::warn!("login refused: {who} is not on the allowlist");
-        return login_error(&state, &jar, &headers, "Wrong username or password.");
-    }
+        return login_error(
+            &state,
+            &jar,
+            &headers,
+            Provider::Local,
+            "Wrong username or password.",
+        );
+    };
 
     let attempt = state.login_guard.enter(&who.to_string()).await;
 
     // Argon2 is deliberately slow; keep it off the async runtime.
-    let stored = state.config.local_password(&who).map(|h| h.to_string());
+    let stored = account.password.clone();
     let password = form.password.clone();
     let verified = match stored {
         Some(hash) => {
@@ -1244,7 +1344,13 @@ async fn local_login(
         Ok(false) => {
             attempt.failed();
             tracing::warn!("failed local login for {who}");
-            return login_error(&state, &jar, &headers, "Wrong username or password.");
+            return login_error(
+                &state,
+                &jar,
+                &headers,
+                Provider::Local,
+                "Wrong username or password.",
+            );
         }
         Err(e) => {
             // A broken checker is not a wrong password, and must not read as one.
@@ -1253,69 +1359,108 @@ async fn local_login(
                 &state,
                 &jar,
                 &headers,
+                Provider::Local,
                 "The server could not check that password. See the log.",
             );
         }
     }
 
-    let user = who.to_string();
-    if !state.config.mfa_required {
+    let (done, response) = after_first_factor(&state, jar, &headers, &id, &who);
+    if done {
         attempt.succeeded();
-        let new_id = state.sessions.login(&id, &user);
-        let jar = jar.add(session_cookie(&state, new_id));
-        tracing::info!("login success for {user}");
-        return (jar, Redirect::to("/webshell/private/")).into_response();
     }
-    // The password just checked out. A trusted device skips the *code* only —
-    // it could not have skipped the step above.
-    if let Some(device) = trusted_device(&state, &jar, &who, &headers) {
-        attempt.succeeded();
-        let new_id = state.sessions.login(&id, &user);
-        let jar = jar.add(session_cookie(&state, new_id));
-        tracing::info!("login success for {user}; MFA skipped via trusted device {device}");
-        return (jar, Redirect::to("/webshell/private/")).into_response();
-    }
-    // Half way in: the password is right but the login is not complete, so
-    // the bucket is not cleared until the code also checks out.
-    drop(attempt);
-    let jar = forget_stale_device(&state, jar, &who);
-    let new_id = state.sessions.begin_mfa(&id, &user);
-    let jar = jar.add(session_cookie(&state, new_id));
-    (jar, Redirect::to("/webshell/mfa")).into_response()
+    // Otherwise half way in: the password is right but the login is not
+    // complete, so the bucket is not cleared until the code also checks out.
+    response
 }
 
-/// Start a Google sign-in. POST (not GET) so it carries the CSRF token and
-/// cannot be triggered by a third-party page linking at us.
-async fn oauth_start(
+/// Go on from a first factor that has just checked out: straight in when
+/// nothing more is needed, else to the MFA page, still unauthenticated. Says
+/// whether the login is complete.
+fn after_first_factor(
+    state: &AppState,
+    jar: SignedCookieJar,
+    headers: &HeaderMap,
+    id: &str,
+    who: &Identity,
+) -> (bool, Response) {
+    let user = who.to_string();
+    // A trusted device skips the *code* only — never what came before it.
+    let skip = match second_factor(state, who) {
+        SecondFactor::None => Some(String::new()),
+        _ => trusted_device(state, &jar, who, headers)
+            .map(|device| format!("; MFA skipped via trusted device {device}")),
+    };
+    if let Some(how) = skip {
+        let jar = jar
+            .add(session_cookie(state, state.sessions.login(id, &user)))
+            .add(method_cookie(state, who.provider()));
+        tracing::info!("login success for {user}{how}");
+        return (
+            true,
+            (jar, Redirect::to("/webshell/private/")).into_response(),
+        );
+    }
+    let jar = forget_stale_device(state, jar, who);
+    let jar = jar.add(session_cookie(state, state.sessions.begin_mfa(id, &user)));
+    (false, (jar, Redirect::to("/webshell/mfa")).into_response())
+}
+
+async fn google_start(
     State(state): State<AppState>,
     jar: SignedCookieJar,
+    headers: HeaderMap,
     Form(form): Form<CsrfForm>,
 ) -> Response {
-    if !state.config.google_usable() {
-        return (StatusCode::FORBIDDEN, "Google sign-in is disabled").into_response();
-    }
+    oauth_start(state, jar, headers, form, Provider::Google).await
+}
+
+async fn rust_oidc_start(
+    State(state): State<AppState>,
+    jar: SignedCookieJar,
+    headers: HeaderMap,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    oauth_start(state, jar, headers, form, Provider::RustOidc).await
+}
+
+/// Start a sign-in at an issuer. POST (not GET) so it carries the CSRF token
+/// and cannot be triggered by a third-party page linking at us.
+async fn oauth_start(
+    state: AppState,
+    jar: SignedCookieJar,
+    headers: HeaderMap,
+    form: CsrfForm,
+    provider: Provider,
+) -> Response {
+    let Some(client) = state.config.logins.client(provider) else {
+        return (StatusCode::FORBIDDEN, "this sign-in method is disabled").into_response();
+    };
     let Some((id, session)) = current_session(&state, &jar) else {
-        return Redirect::to("/webshell/login").into_response();
+        return Redirect::to(&login_url(provider)).into_response();
     };
     if !csrf_matches(&session.csrf, &form.csrf) {
         return (StatusCode::FORBIDDEN, "invalid CSRF token").into_response();
     }
-    let (Some(client_id), Some(redirect_uri)) = (
-        state.config.google_client_id.as_deref(),
-        state.config.redirect_uri(),
-    ) else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Google sign-in is not configured",
-        )
-            .into_response();
-    };
     // state/nonce/verifier live on the session, so only this browser can
     // complete the login they started.
-    let flow = oidc::Flow::new();
-    let url = oidc::authorize_url(client_id, &redirect_uri, &flow);
-    state.sessions.set_oauth(&id, Some(flow));
-    Redirect::to(&url).into_response()
+    let flow = oidc::Flow::new(provider);
+    match client.authorize_url(&state.http, &flow).await {
+        Ok(url) => {
+            state.sessions.set_oauth(&id, Some(flow));
+            Redirect::to(&url).into_response()
+        }
+        Err(e) => {
+            tracing::error!("{} sign-in could not start: {e}", provider.as_str());
+            login_error(
+                &state,
+                &jar,
+                &headers,
+                provider,
+                "That sign-in is not available right now. See the server log.",
+            )
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1328,29 +1473,56 @@ struct CallbackQuery {
     error: Option<String>,
 }
 
-/// Where Google sends the browser back. Everything that can go wrong here is
-/// answered with the same page and a generic message; the specific reason goes
-/// to the log, so a failed login never tells an attacker which check tripped.
-async fn oauth_callback(
+async fn google_callback(
     State(state): State<AppState>,
     jar: SignedCookieJar,
     headers: HeaderMap,
     Query(q): Query<CallbackQuery>,
 ) -> Response {
-    if !state.config.google_usable() {
-        return (StatusCode::FORBIDDEN, "Google sign-in is disabled").into_response();
-    }
+    oauth_callback(state, jar, headers, q, Provider::Google).await
+}
+
+async fn rust_oidc_callback(
+    State(state): State<AppState>,
+    jar: SignedCookieJar,
+    headers: HeaderMap,
+    Query(q): Query<CallbackQuery>,
+) -> Response {
+    oauth_callback(state, jar, headers, q, Provider::RustOidc).await
+}
+
+/// Where an issuer sends the browser back. Everything that can go wrong here is
+/// answered with the same page and a generic message; the specific reason goes
+/// to the log, so a failed login never tells an attacker which check tripped.
+async fn oauth_callback(
+    state: AppState,
+    jar: SignedCookieJar,
+    headers: HeaderMap,
+    q: CallbackQuery,
+    provider: Provider,
+) -> Response {
+    let issuer = provider.as_str();
+    let Some(client) = state.config.logins.client(provider) else {
+        return (StatusCode::FORBIDDEN, "this sign-in method is disabled").into_response();
+    };
     let Some((id, session)) = current_session(&state, &jar) else {
         return login_error(
             &state,
             &jar,
             &headers,
+            provider,
             "Your login session expired. Try again.",
         );
     };
     if let Some(error) = q.error.as_deref() {
-        tracing::warn!("google sign-in returned error {error:?}");
-        return login_error(&state, &jar, &headers, "Google declined the sign-in.");
+        tracing::warn!("{issuer} sign-in returned error {error:?}");
+        return login_error(
+            &state,
+            &jar,
+            &headers,
+            provider,
+            "The sign-in was declined.",
+        );
     }
     let (Some(flow), Some(code), Some(returned_state)) =
         (session.oauth.clone(), q.code.as_deref(), q.state.as_deref())
@@ -1359,70 +1531,51 @@ async fn oauth_callback(
             &state,
             &jar,
             &headers,
+            provider,
             "That sign-in did not complete. Try again.",
         );
     };
-    // Constant-time: `state` is a per-login secret like any other.
-    if !csrf_matches(&flow.state, returned_state) {
-        tracing::warn!("google callback: state mismatch");
+    // Constant-time: `state` is a per-login secret like any other. A flow
+    // begun at one issuer is never finished by another's callback.
+    if flow.provider != provider || !csrf_matches(&flow.state, returned_state) {
+        tracing::warn!("{issuer} callback: state mismatch");
         return login_error(
             &state,
             &jar,
             &headers,
+            provider,
             "That sign-in did not complete. Try again.",
         );
     }
     // One-shot: a code, and this flow, are good for exactly one attempt.
     state.sessions.set_oauth(&id, None);
 
-    let (Some(client_id), Some(client_secret), Some(redirect_uri)) = (
-        state.config.google_client_id.as_deref(),
-        state.config.google_client_secret.as_deref(),
-        state.config.redirect_uri(),
-    ) else {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Google sign-in is not configured",
-        )
-            .into_response();
-    };
-
-    let verified = match oidc::exchange(
-        &state.http,
-        client_id,
-        client_secret,
-        &redirect_uri,
-        code,
-        &flow,
-    )
-    .await
-    {
+    let verified = match client.exchange(&state.http, code, &flow).await {
         Ok(v) => v,
         Err(e) => {
-            tracing::warn!("google sign-in failed: {e}");
+            tracing::warn!("{issuer} sign-in failed: {e}");
             return login_error(
                 &state,
                 &jar,
                 &headers,
-                "Could not verify that Google account.",
+                provider,
+                "Could not verify that account.",
             );
         }
     };
 
-    if !state.config.permits(&verified.identity) {
-        tracing::warn!(
-            "login refused: {} is not on the allowlist",
-            verified.identity
-        );
+    if state.config.logins.account(&verified.identity).is_none() {
+        tracing::warn!("login refused: {} is not allowed", verified.identity);
         return login_error(
             &state,
             &jar,
             &headers,
+            provider,
             "That account is not permitted to use this server.",
         );
     }
-    // Same address, different Google account: refuse rather than hand over the
-    // previous holder's slots and enrollment.
+    // Same name, different account: refuse rather than hand over the previous
+    // holder's access.
     match state
         .enrollment
         .pin_subject(&verified.identity, &verified.sub)
@@ -1430,14 +1583,15 @@ async fn oauth_callback(
         Ok(true) => {}
         Ok(false) => {
             tracing::warn!(
-                "login refused: {} now resolves to a different Google account",
+                "login refused: {} now resolves to a different account at the issuer",
                 verified.identity
             );
             return login_error(
                 &state,
                 &jar,
                 &headers,
-                "That address now belongs to a different Google account.",
+                provider,
+                "That name now belongs to a different account.",
             );
         }
         Err(e) => {
@@ -1446,39 +1600,23 @@ async fn oauth_callback(
                 &state,
                 &jar,
                 &headers,
+                provider,
                 "Server could not record this login.",
             );
         }
     }
 
-    let user = verified.identity.to_string();
-    if !state.config.mfa_required {
-        let new_id = state.sessions.login(&id, &user);
-        let jar = jar.add(session_cookie(&state, new_id));
-        tracing::info!("login success for {user}");
-        return (jar, Redirect::to("/webshell/private/")).into_response();
-    }
-    // Google has just vouched for this identity. A trusted device skips the
-    // code that would follow — never the sign-in that came before it.
-    if let Some(device) = trusted_device(&state, &jar, &verified.identity, &headers) {
-        let new_id = state.sessions.login(&id, &user);
-        let jar = jar.add(session_cookie(&state, new_id));
-        tracing::info!("login success for {user}; MFA skipped via trusted device {device}");
-        return (jar, Redirect::to("/webshell/private/")).into_response();
-    }
-    // MFA is required: hand off to enrollment or verification, still unauthenticated.
-    let jar = forget_stale_device(&state, jar, &verified.identity);
-    let new_id = state.sessions.begin_mfa(&id, &user);
-    let jar = jar.add(session_cookie(&state, new_id));
-    (jar, Redirect::to("/webshell/mfa")).into_response()
+    after_first_factor(&state, jar, &headers, &id, &verified.identity).1
 }
 
-/// Re-render the login page with a message. Used for every callback failure so
+/// Re-render the login page with a message, still on the method that was being
+/// used. Used for every callback failure so
 /// the browser lands somewhere useful instead of on a bare status code.
 fn login_error(
     state: &AppState,
     jar: &SignedCookieJar,
     headers: &HeaderMap,
+    shown: Provider,
     message: &str,
 ) -> Response {
     let csrf = current_session(state, jar)
@@ -1488,53 +1626,99 @@ fn login_error(
     let html = render_login(
         state,
         &csrf,
-        &nonce,
+        Some(shown),
         &format!("<p class=\"error\">{}</p>", html_escape(message)),
     );
-    (html_headers(&nonce, true, headers), Html(html)).into_response()
+    (html_headers(state, &nonce, true, headers), Html(html)).into_response()
 }
 
-fn render_login(state: &AppState, csrf: &str, nonce: &str, error: &str) -> String {
-    let local = state.config.local_usable();
-    let google = state.config.google_usable();
+fn login_url(method: Provider) -> String {
+    format!("/webshell/login?method={}", method.as_str())
+}
+
+/// One method at a time: `shown`, or the default. When there are others, a link
+/// under it opens a dialog to pick from. The dialog is a native popover and the
+/// choices are plain links, so none of this needs a script. A method that is
+/// not configured is absent from the page, not merely invisible in it.
+fn render_login(state: &AppState, csrf: &str, shown: Option<Provider>, error: &str) -> String {
+    let methods = &state.config.logins.methods;
+    let shown = shown
+        .filter(|m| methods.contains(m))
+        .or(methods.first().copied());
     let csrf_field = format!(
         "<input type=\"hidden\" name=\"csrf\" value=\"{}\" />",
         html_escape(csrf)
     );
-    // Built, not commented out: a disabled method should be absent from the
-    // page, not merely invisible in it.
-    let local_form = if local {
-        format!(
+    let mut html = match shown {
+        Some(Provider::Local) => format!(
             "<form method=\"post\" action=\"/webshell/login/local\" autocomplete=\"off\">\
              <label for=\"username\">Username</label>\
              <input id=\"username\" name=\"username\" autocomplete=\"username\" autofocus required />\
              <label for=\"password\">Password</label>\
              <input id=\"password\" name=\"password\" type=\"password\" autocomplete=\"current-password\" required />\
              {csrf_field}<button type=\"submit\">Sign in</button></form>"
-        )
-    } else {
-        String::new()
-    };
-    let google_form = if google {
-        format!(
+        ),
+        Some(Provider::Google) => format!(
             "<form method=\"post\" action=\"/webshell/oauth/start\">{csrf_field}\
-             <button class=\"google\" type=\"submit\">\
-             <span class=\"g\">G</span> Continue with Google</button></form>"
-        )
-    } else {
-        String::new()
+             <button type=\"submit\">{}Continue with Google</button></form>",
+            method_icon(Provider::Google)
+        ),
+        Some(Provider::RustOidc) => format!(
+            "<form method=\"post\" action=\"/webshell/oauth/start/rust-oidc\">{csrf_field}\
+             <button type=\"submit\">{}Continue with rust-oidc</button></form>",
+            method_icon(Provider::RustOidc)
+        ),
+        Some(Provider::Microsoft | Provider::Apple) | None => String::new(),
     };
-    let divider = if local && google {
-        "<p class=\"or\">or</p>"
-    } else {
-        ""
-    };
+    if methods.len() > 1 {
+        html.push_str(
+            "<button type=\"button\" class=\"switch\" popovertarget=\"methods\">\
+             Switch login method</button>\
+             <div id=\"methods\" popover role=\"dialog\" aria-labelledby=\"methods-title\">\
+             <h2 id=\"methods-title\">Choose how to sign in</h2>",
+        );
+        for method in methods {
+            let name = match method {
+                Provider::Local => "Username and password",
+                Provider::Google => "Google",
+                Provider::RustOidc => "rust-oidc",
+                Provider::Microsoft | Provider::Apple => continue,
+            };
+            let current = if Some(*method) == shown {
+                " aria-current=\"true\""
+            } else {
+                ""
+            };
+            html.push_str(&format!(
+                "<a class=\"method\" href=\"{}\"{current}>{}{name}</a>",
+                login_url(*method),
+                method_icon(*method)
+            ));
+        }
+        html.push_str(
+            "<button type=\"button\" class=\"switch\" popovertarget=\"methods\" \
+             popovertargetaction=\"hide\">Cancel</button></div>",
+        );
+    }
     include_str!("../static/login.html")
-        .replace("<!--LOCALFORM-->", &local_form)
-        .replace("<!--GOOGLEFORM-->", &google_form)
-        .replace("<!--OR-->", divider)
-        .replace("{{NONCE}}", &html_escape(nonce))
+        .replace("<!--METHODS-->", &html)
         .replace("<!--ERROR-->", error)
+}
+
+fn method_icon(method: Provider) -> &'static str {
+    match method {
+        Provider::Google => "<span class=\"icon g\" aria-hidden=\"true\">G</span>",
+        Provider::Local => {
+            "<svg class=\"icon\" viewBox=\"0 0 24 24\" aria-hidden=\"true\">\
+             <rect x=\"5\" y=\"11\" width=\"14\" height=\"9\" rx=\"2\"/>\
+             <path d=\"M8 11V8a4 4 0 0 1 8 0v3\"/></svg>"
+        }
+        _ => {
+            "<svg class=\"icon\" viewBox=\"0 0 24 24\" aria-hidden=\"true\">\
+             <path d=\"M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z\"/>\
+             <path d=\"M9 12l2 2 4-4\"/></svg>"
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1552,20 +1736,37 @@ struct MfaForm {
 
 /// The TOTP step: enrollment for an identity with no secret yet, verification
 /// for one that has. Reached only with an `mfa_pending` session, which is
-/// issued solely by a completed Google sign-in.
+/// issued solely once a first factor has checked out.
 async fn mfa_page(
     State(state): State<AppState>,
     jar: SignedCookieJar,
     headers: HeaderMap,
 ) -> Response {
-    let Some((_, session)) = current_session(&state, &jar).filter(|(_, s)| s.mfa_pending) else {
+    let Some((id, session)) = current_session(&state, &jar).filter(|(_, s)| s.mfa_pending) else {
         return Redirect::to("/webshell/login").into_response();
     };
-    render_mfa(&state, &session, &headers, "")
+    if mfa_not_needed(&state, &id, &session) {
+        return Redirect::to("/webshell/login").into_response();
+    }
+    render_mfa(&state, &id, &session, &headers, "")
+}
+
+/// A login was waiting for a code when the server was restarted with MFA off
+/// for that account. There is no code to check, so it starts over.
+fn mfa_not_needed(state: &AppState, id: &str, session: &session::Session) -> bool {
+    let off = session
+        .username
+        .parse()
+        .is_ok_and(|who| matches!(second_factor(state, &who), SecondFactor::None));
+    if off {
+        state.sessions.remove(id);
+    }
+    off
 }
 
 fn render_mfa(
     state: &AppState,
+    session_id: &str,
     session: &session::Session,
     headers: &HeaderMap,
     error: &str,
@@ -1573,11 +1774,10 @@ fn render_mfa(
     let Ok(id) = session.username.parse::<Identity>() else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "malformed identity").into_response();
     };
-    let record = state.enrollment.get(&id).unwrap_or_default();
     let nonce = config::random_token(16);
 
-    // Already enrolled: ask for a code, and never re-show the secret.
-    if record.enrolled() {
+    // There is a secret: ask for a code, and never show it.
+    if !matches!(second_factor(state, &id), SecondFactor::Enroll) {
         // Built, not hidden: a disabled option should be absent from the page,
         // the same way `render_login` omits a login method it cannot offer.
         let remember = if state.config.remember_device {
@@ -1586,7 +1786,7 @@ fn render_mfa(
                 "<div class=\"remember\">\
                  <input type=\"checkbox\" id=\"remember\" name=\"remember\" value=\"1\" />\
                  <label for=\"remember\">Remember this device for {days} days\
-                 <span class=\"hint\">You will still enter your password. \
+                 <span class=\"hint\">You will still sign in. \
                  Only do this on a device you control.</span></label></div>"
             )
         } else {
@@ -1597,14 +1797,16 @@ fn render_mfa(
             .replace("{{NONCE}}", &html_escape(&nonce))
             .replace("{{USER}}", &html_escape(id.subject()))
             .replace("<!--REMEMBER-->", &remember)
-            .replace("<!--ERROR-->", error);
-        return (html_headers(&nonce, true, headers), Html(html)).into_response();
+            .replace("<!--ERROR-->", &html_escape(error))
+            .replace("{{SCRIPT}}", MFA_JS);
+        return (html_headers(state, &nonce, true, headers), Html(html)).into_response();
     }
 
     // Not enrolled: show a QR for a secret that is NOT stored until a code
     // proves the authenticator has it. The pending secret rides in the form so
-    // no half-finished enrollment is ever persisted.
-    let seed = totp::generate_seed();
+    // no half-finished enrollment is ever persisted. The session remembers it:
+    // a new one would strand the entry that was just scanned.
+    let seed = state.sessions.setup_seed(session_id);
     let uri = totp::provisioning_uri(&seed, id.subject());
     let qr = match totp::qr_svg(&uri) {
         Ok(qr) => qr,
@@ -1618,8 +1820,9 @@ fn render_mfa(
         .replace("{{NONCE}}", &html_escape(&nonce))
         .replace("{{QR}}", &qr)
         .replace("{{SEED}}", &html_escape(&seed))
-        .replace("<!--ERROR-->", error);
-    (html_headers(&nonce, true, headers), Html(html)).into_response()
+        .replace("<!--ERROR-->", &html_escape(error))
+        .replace("{{SCRIPT}}", MFA_JS);
+    (html_headers(state, &nonce, true, headers), Html(html)).into_response()
 }
 
 /// End an MFA-pending session whose identity is locked out, and send the
@@ -1640,12 +1843,12 @@ fn mfa_locked_out(
     state.sessions.remove(id);
     let jar = jar.add(session_cookie(state, state.sessions.create()));
     let minutes = left.as_secs().div_ceil(60);
-    let page = login_error(
-        state,
-        &jar,
-        headers,
-        &format!("Too many wrong codes. Sign in again in {minutes} minute(s)."),
-    );
+    let message = format!("Too many wrong codes. Sign in again in {minutes} minute(s).");
+    if wants_json(headers) {
+        let body = Json(serde_json::json!({ "error": message, "ended": true }));
+        return (StatusCode::TOO_MANY_REQUESTS, jar, body).into_response();
+    }
+    let page = login_error(state, &jar, headers, identity.provider(), &message);
     (jar, page).into_response()
 }
 
@@ -1657,11 +1860,46 @@ fn replay_guard(state: &AppState, user: &str) -> Arc<totp::ReplayGuard> {
         .clone()
 }
 
+/// Shared by both MFA pages, inlined under their nonce.
+const MFA_JS: &str = include_str!("../static/mfa.js");
+
+fn wants_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("application/json"))
+}
+
+/// The pages' script asks for JSON and is told where to go `next`; a plain
+/// form post gets the redirect itself.
 async fn mfa_submit(
     State(state): State<AppState>,
     jar: SignedCookieJar,
     headers: HeaderMap,
     Form(form): Form<MfaForm>,
+) -> Response {
+    let json = wants_json(&headers);
+    let mut response = mfa_check(state, jar, headers, form).await;
+    if json {
+        if let Some(next) = response.headers_mut().remove(axum::http::header::LOCATION) {
+            let next = next.to_str().unwrap_or("/webshell/login");
+            let mut told = Json(serde_json::json!({ "next": next })).into_response();
+            // The session and trusted-device cookies.
+            for cookie in response.headers().get_all(axum::http::header::SET_COOKIE) {
+                told.headers_mut()
+                    .append(axum::http::header::SET_COOKIE, cookie.clone());
+            }
+            return told;
+        }
+    }
+    response
+}
+
+async fn mfa_check(
+    state: AppState,
+    jar: SignedCookieJar,
+    headers: HeaderMap,
+    form: MfaForm,
 ) -> Response {
     let Some((id, session)) = current_session(&state, &jar).filter(|(_, s)| s.mfa_pending) else {
         return Redirect::to("/webshell/login").into_response();
@@ -1672,6 +1910,9 @@ async fn mfa_submit(
     let Ok(identity) = session.username.parse::<Identity>() else {
         return (StatusCode::INTERNAL_SERVER_ERROR, "malformed identity").into_response();
     };
+    if mfa_not_needed(&state, &id, &session) {
+        return Redirect::to("/webshell/login").into_response();
+    }
     // Guessing a six-digit code is exactly the thing a tarpit is for. Codes
     // have their own bucket, so they cannot be cleared by a right password.
     let attempt = state.login_guard.enter(&format!("mfa:{identity}")).await;
@@ -1679,13 +1920,12 @@ async fn mfa_submit(
         return mfa_locked_out(&state, jar, &headers, &id, &identity, left);
     }
 
-    let record = state.enrollment.get(&identity).unwrap_or_default();
-    let enrolling = !record.enrolled();
-    let secret = match record.mfa_secret.clone() {
-        Some(secret) => secret,
+    let (secret, enrolling) = match second_factor(&state, &identity) {
+        SecondFactor::Verify { secret, .. } => (secret, false),
         // Enrollment: the candidate secret comes back with the form, and is
         // only written once a code proves the authenticator holds it.
-        None => form.seed.clone().unwrap_or_default(),
+        SecondFactor::Enroll => (form.seed.clone().unwrap_or_default(), true),
+        SecondFactor::None => return Redirect::to("/webshell/login").into_response(),
     };
 
     let verified = totp::valid_seed(&secret) && totp::verify(&secret, &form.otp);
@@ -1700,12 +1940,15 @@ async fn mfa_submit(
             }
         }
         let message = if verified {
-            "<p class=\"error\">That code has already been used. \
-             Wait for your authenticator to show the next one.</p>"
+            "That code has already been used. Wait for your authenticator to show the next one."
         } else {
-            "<p class=\"error\">That code is not right. Wait for a new one and try again.</p>"
+            "That code is not right. Wait for a new one and try again."
         };
-        return render_mfa(&state, &session, &headers, message);
+        if wants_json(&headers) {
+            let body = Json(serde_json::json!({ "error": message }));
+            return (StatusCode::UNPROCESSABLE_ENTITY, body).into_response();
+        }
+        return render_mfa(&state, &id, &session, &headers, message);
     }
 
     if enrolling {
@@ -1731,7 +1974,9 @@ async fn mfa_submit(
     attempt.succeeded();
     state.login_guard.mfa_succeeded(&session.username);
     let new_id = state.sessions.login(&id, &session.username);
-    let mut jar = jar.add(session_cookie(&state, new_id));
+    let mut jar = jar
+        .add(session_cookie(&state, new_id))
+        .add(method_cookie(&state, identity.provider()));
 
     // Trust this browser, if it asked and the deployment allows it. Only after
     // the code verified, cleared the replay guard, and (when enrolling) the
@@ -1742,7 +1987,7 @@ async fn mfa_submit(
     // arrives on that path was hand-crafted rather than clicked; it is
     // ignored rather than honoured.
     if state.config.remember_device && form.remember.is_some() && !enrolling {
-        match current_enrolled_at(&state, &identity) {
+        match current_stamp(&state, &identity) {
             Some(enrolled_at) => {
                 match state.devices.mint(
                     &identity,
@@ -1828,7 +2073,8 @@ async fn logout(
             }
         }
         return (
-            jar.remove(cleared_device_cookie()),
+            jar.remove(cleared_device_cookie())
+                .remove(Cookie::build((METHOD_COOKIE, "")).path(BASE_PATH).build()),
             Redirect::to("/webshell/login"),
         )
             .into_response();
@@ -1861,16 +2107,16 @@ async fn terminal_page(
         .replace("<!--DEVICESBTN-->", devices_btn)
         .replace("{{NONCE}}", &html_escape(&nonce));
     // no-store: this markup carries the CSRF token and the username.
-    (html_headers(&nonce, true, &headers), Html(html)).into_response()
+    (html_headers(&state, &nonce, true, &headers), Html(html)).into_response()
 }
 
 // ---- terminal APIs ---------------------------------------------------------
 
 async fn list_terminals(State(state): State<AppState>, jar: SignedCookieJar) -> Response {
-    let Some(session) = authed_session(&state, &jar) else {
+    if authed_session(&state, &jar).is_none() {
         return (StatusCode::UNAUTHORIZED, "not authenticated").into_response();
-    };
-    Json(state.terminals.list(&session.username)).into_response()
+    }
+    Json(state.terminals.list(&state.config.owner)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1890,7 +2136,7 @@ async fn reset_terminal(
     if !csrf_matches(&session.csrf, &form.csrf) {
         return (StatusCode::FORBIDDEN, "invalid CSRF token").into_response();
     }
-    state.terminals.reset(&session.username, form.index);
+    state.terminals.reset(&state.config.owner, form.index);
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -1915,7 +2161,7 @@ async fn set_prefs(
     }
     let font_family: String = form.font_family.chars().take(200).collect();
     util::lock(&state.prefs).insert(
-        session.username.clone(),
+        state.config.owner.clone(),
         ClientPrefs {
             font_size: form.font_size.clamp(8, 40),
             font_family,
@@ -1944,7 +2190,7 @@ struct ShareResponse {
     expires_in_secs: u64,
 }
 
-/// Mint a read-only share link for one of the caller's slots, valid for the
+/// Mint a read-only share link for one of the slots, valid for the
 /// requested duration (independent of the caller's login session).
 async fn create_share(
     State(state): State<AppState>,
@@ -1968,7 +2214,7 @@ async fn create_share(
     }
     let ttl_secs = form.ttl_secs.clamp(1, state.config.max_share_secs);
     let (token, grant_id) = match state.shares.create(
-        &session.username,
+        &state.config.owner,
         form.index,
         std::time::Duration::from_secs(ttl_secs),
         &form.note,
@@ -2023,13 +2269,13 @@ struct ShareEntry {
 }
 
 async fn list_shares(State(state): State<AppState>, jar: SignedCookieJar) -> Response {
-    let Some(session) = authed_session(&state, &jar) else {
+    if authed_session(&state, &jar).is_none() {
         return (StatusCode::UNAUTHORIZED, "not authenticated").into_response();
-    };
+    }
     let now = now_unix();
     let mut entries: Vec<ShareEntry> = state
         .shares
-        .list(&session.username)
+        .list(&state.config.owner)
         .iter()
         .map(|g| ShareEntry {
             grant_id: g.id.clone(),
@@ -2060,7 +2306,7 @@ async fn revoke_share(
     if !csrf_matches(&session.csrf, &form.csrf) {
         return (StatusCode::FORBIDDEN, "invalid CSRF token").into_response();
     }
-    if state.shares.revoke(&session.username, &form.grant_id) {
+    if state.shares.revoke(&state.config.owner, &form.grant_id) {
         StatusCode::NO_CONTENT.into_response()
     } else {
         (StatusCode::NOT_FOUND, "share grant not found").into_response()
@@ -2098,7 +2344,7 @@ async fn list_devices(State(state): State<AppState>, jar: SignedCookieJar) -> Re
     };
     let now = now_unix();
     let here = device_token(&jar).and_then(|t| state.devices.id_for_token(&t));
-    let devices: Vec<DeviceEntry> = match current_enrolled_at(&state, &identity) {
+    let devices: Vec<DeviceEntry> = match current_stamp(&state, &identity) {
         Some(enrolled_at) => state
             .devices
             .list(&identity, enrolled_at, now)
@@ -2282,14 +2528,14 @@ async fn access_page(
     if resolve_share(&state, &q.token).is_none() {
         return (
             StatusCode::GONE,
-            html_headers(&nonce, false, &headers),
+            html_headers(&state, &nonce, false, &headers),
             Html(SHARE_INVALID_HTML.replace("{{NONCE}}", &html_escape(&nonce))),
         )
             .into_response();
     }
     let html = include_str!("../static/access.html").replace("{{NONCE}}", &html_escape(&nonce));
     // no-store: the page is reached with a capability token in its URL.
-    (html_headers(&nonce, true, &headers), Html(html)).into_response()
+    (html_headers(&state, &nonce, true, &headers), Html(html)).into_response()
 }
 
 /// Read-only WebSocket for a share link. The token is the credential (no cookie,
@@ -2401,7 +2647,8 @@ async fn ws_handler(
     let terminals = state.terminals.clone();
     let revoked = session.revocation();
     let deadline = tokio::time::Instant::now() + session.remaining(state.sessions.ttl());
-    let user = session.username;
+    // Every login works in the same terminals: see `Config::owner`.
+    let user = state.config.owner.clone();
     let redraw = state.config.redraw_interval;
     ws.max_message_size(state.config.ws_message_limit)
         .max_frame_size(state.config.ws_message_limit)
