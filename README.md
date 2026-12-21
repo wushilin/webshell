@@ -1,8 +1,9 @@
 # webshell
 
 A browser-based login shell built with **axum** + **tokio** and
-[xterm.js](https://xtermjs.org/). Sign in with **Google** or a
-**webshell-managed password**, add a **TOTP second factor**, and get persistent,
+[xterm.js](https://xtermjs.org/). Sign in with a
+**webshell-managed password**, **Google** or your own
+[**rust-oidc**](https://github.com/wushilin/rust-oidc) server, add a **TOTP second factor**, and get persistent,
 resumable terminal slots — like an always-attached `tmux`, in the browser — plus
 read-only share links so others can watch a session live.
 
@@ -85,7 +86,7 @@ dependencies at all — no glibc version to match, no PAM, nothing to install
 alongside them. Drop one on any Linux host and run it:
 
 ```sh
-VER=0.4.2                       # or whatever the latest release is
+VER=0.5.0                       # or whatever the latest release is
 OS=linux                        # or macos, freebsd
 ARCH=x86_64                     # or aarch64
 ASSET=webshell-$VER-$OS-$ARCH$( [ "$OS" = linux ] && echo -musl )
@@ -206,7 +207,7 @@ The wire protocol is deliberately small — JSON control frames (`open`, `resize
 `mode`, `close` from the client; `hello`, `closed` and the periodic `redraw` tick
 from the server) and binary frames tagged with a one-byte slot index — so it is
 straightforward to drive programmatically. Note that authentication still
-applies — signed cookie + CSRF, behind Google or a local password: an agent has
+applies — signed cookie + CSRF, behind one of the sign-in methods: an agent has
 to log in like anyone else, and there is no API-token path today.
 
 ## Screenshots
@@ -249,7 +250,7 @@ to log in like anyone else, and there is no API-token path today.
 ## What it does
 
 Point a browser at `https://your-host/webshell/`, sign in, and you get a real
-terminal. Each identity has its own fixed set of **persistent slots**: the shell in a slot keeps running even after you close the tab, and
+terminal. There is one fixed set of **persistent slots**, whichever way you signed in: the shell in a slot keeps running even after you close the tab, and
 reconnecting replays the recent scrollback — so long-running work survives
 disconnects and you can pick up exactly where you left off from any device.
 
@@ -261,19 +262,21 @@ You can even broadcast your live session in 1 to N multicasting.
 
 ## Features
 
-- **Two ways in, both optional.** **Google sign-in** (OpenID Connect) and a
-  **webshell-managed password**. Enable either or both; a method only appears
-  when it is also fully configured, so there are no buttons that cannot work.
-- **An explicit allowlist.** Every login must match an entry in `auth.users`,
-  written as `provider:subject` — `google:you@gmail.com`, `local:alice`. The
-  prefix matters: the same address at two providers is two different identities.
-- **Optional TOTP second factor.** With `mfa.required`, the first login walks you
-  through enrolling an authenticator (QR code or a typed setup key), **per
-  identity**. Codes are **single-use** — an accepted code is refused if presented
-  again inside its validity window.
-- **Multiple people, separate workspaces.** Each identity gets its own slots,
-  scrollback and share links. Note they all run as the **same OS account** — this
-  is workspace separation, not privilege separation.
+- **Three ways in, any mix of them.** A **webshell-managed password**, **Google
+  sign-in** and a **rust-oidc** server. The login page shows the
+  default one, a link under it switches to another, and a method that is not
+  configured is not shown.
+- **An explicit allowlist.** Every account that may log in is named in
+  `authentication.toml`. The same address at two providers is two different
+  logins, each with its own settings.
+- **TOTP second factor, on by default.** The first login walks you through
+  enrolling an authenticator (QR code or a typed setup key), **per login**; or put
+  the seed in the configuration. Codes are **single-use** — an accepted code is
+  refused if presented again inside its validity window. rust-oidc does its own
+  MFA, and webshell checks that it did.
+- **One set of terminals.** Every login opens the same slots, scrollback and
+  share links, so a backup login reaches the sessions you left running. They all
+  run as the **same OS account** in any case.
 - **Genuine login shell.** Each slot opens the process owner's configured login
   shell with the correct home directory and environment.
 - **Persistent, resumable slots** (default 10). A slot's shell survives
@@ -321,13 +324,14 @@ You can even broadcast your live session in 1 to N multicasting.
 ```
 browser (xterm.js)  ──TLS──►  reverse proxy  ──►  webshell (axum)
   /webshell/login              (terminates TLS)     allowlist, CSRF, session
-  /webshell/oauth/*      ◄── google sign-in ──►     per-identity slots
+  /webshell/oauth/*      ◄─ google, rust-oidc ─►    shared slots
   /webshell/private/...  ◄── auth-gated ──►         + TOTP second factor
   /webshell/public/access  ◄── token, read-only ──► each slot = login shell / PTY
 ```
 
-- `/webshell/login` — the sign-in page (local form, Google button, or both).
-- `/webshell/oauth/start` and `/webshell/oauth/callback` — the Google flow.
+- `/webshell/login` — the sign-in page: the default method, then the others.
+- `/webshell/oauth/start` and `/webshell/oauth/callback` — the Google flow;
+  the same two with `/rust-oidc` appended are the rust-oidc flow.
 - `/webshell/mfa` — TOTP enrollment and verification.
 - `/webshell/private/*` — the terminal UI, WebSocket, and APIs (auth-gated by a
   single middleware layer).
@@ -338,9 +342,9 @@ browser (xterm.js)  ──TLS──►  reverse proxy  ──►  webshell (axum
 Configuration is a TOML file (default `config.toml`), grouped into tables:
 
 ```sh
-webshell genconfig -c config.toml   # write a starter config
-webshell validate  -c config.toml   # check it
-webshell passwd    local:alice      # hash a password to paste in
+webshell genconfig -c config.toml   # write a starter config and authentication.toml
+webshell validate  -c config.toml   # check both files
+webshell passwd    alice            # hash a password to paste in
 webshell run       -c config.toml   # run (also the default subcommand)
 ```
 
@@ -349,25 +353,21 @@ Every table and key is optional; a missing one falls back to the default.
 | Table | Key | Default | Description |
 |---|---|---|---|
 | `[network]` | `bind` | `127.0.0.1:8080` | Listen address. |
-| | `public_base_url` | *(none)* | Browser-facing base URL. Builds share links, is accepted as a WS `Origin`, and **the Google redirect URI is derived from it**. |
+| | `public_base_url` | *(none)* | Browser-facing base URL. Builds share links, is accepted as a WS `Origin`, and **the Google and rust-oidc redirect URIs are derived from it**. |
 | | `allowed_origins` | *(empty)* | Extra WebSocket `Origin`s, on top of the request's own `Host`. |
 | | `strict_origin` | `false` | Accept only the listed origins, dropping the Host fallback. |
 | | `cookie_secure` | `false` | Mark the session cookie `Secure` and send HSTS. Implied by an `https://` `public_base_url`; **set `true` when served over HTTPS without one.** |
 | | `trusted_proxies` | *(empty)* | Immediate TCP proxy IPs/CIDRs allowed to send PROXY protocol v1/v2. They may also set forwarding headers such as `X-Forwarded-For`. Empty trusts nobody. |
-| `[auth]` | `users` | *(empty)* | The allowlist, as `provider:subject`. Nobody can log in while empty. |
-| | `login_methods` | `["local"]` | `"local"`, `"google"`, or both. |
+| `[auth]` | `authentication_path` | `authentication.toml` | Who may log in, and how — see below. Relative to the config file. |
 | | `session_ttl_secs` | `28800` | Login-session lifetime. |
 | | `session_path` | *(none)* | Optional restart-surviving login session state file. Relative paths resolve beside the config file. |
 | | `secret_base64` | *(generated)* | base64 cookie key (≥64 bytes). If unset in config-backed mode, webshell generates one and writes it into the config on startup. |
-| `[mfa]` | `required` | `true` | Require a TOTP code. |
-| | `enrollment_path` | `enrollment.toml` | Per-identity enrollment state, relative to the config file. |
+| `[mfa]` | `enrollment_path` | `enrollment.toml` | Per-login enrollment state, relative to the config file. |
 | | `remember_device` | `false` | Offer "remember this device", letting a browser that has already passed a code skip the **code** — never the password — for a while. See below. |
 | | `remember_device_days` | `30` | How long a remembered device stays trusted. Absolute from the moment the box was ticked; clamped to 1–90. |
 | | `device_path` | `devices.toml` | Trusted-device state, relative to the config file. |
 | | `max_devices_per_identity` | `10` | Simultaneously-trusted browsers per identity; reaching it evicts the least recently used. |
-| `[google]` | `client_id` | *(none)* | OAuth client ID. |
-| | `client_secret` | *(none)* | OAuth client secret. |
-| `[terminals]` | `max_sessions` | `10` | Persistent slots per identity. |
+| `[terminals]` | `max_sessions` | `10` | Persistent slots, shared by every login. |
 | | `scrollback_bytes` | `131072` | Replay buffer per slot. |
 | | `login_cmd` | *(passwd shell + `-l`)* | Shell override, as an argv array — see below. |
 | | `redraw_interval_secs` | `30` | Period of the server-sent `redraw` frame carrying the server's rendering of the visible screen, which browsers write in place; `0` disables it. |
@@ -378,33 +378,88 @@ Every table and key is optional; a missing one falls back to the default.
 | | `store_dir` | `certs` | ACME account key + certificate cache, relative to the config file. |
 | | `lets_encrypt_staging` | `false` | Use the staging endpoint (untrusted certs, generous rate limits) for first-time setup. |
 | | `contact_email` | *(none)* | ACME contact; Let's Encrypt mails expiry warnings if renewal breaks. |
-| `[local_passwords]` | *(per identity)* | — | Password per `local:` identity. **Must be last** — see below. |
 
 `WEBSHELL_CONFIG` may point at the config file instead of `-c`.
 
-> **The one TOML trap:** a `[table]` header captures every key after it, so
-> `[local_passwords]` has to be the **last** section in the file. Put a plain
-> key below it and it silently becomes a password entry, and the server refuses
-> to start with a confusing type error.
+### Who may log in: `authentication.toml`
 
-### Local passwords
+Logins live in their own file beside `config.toml`, because it is edited by hand
+and holds credentials. Keep it `0600`; `genconfig` creates it that way, and
+webshell warns at startup if other accounts can read it.
 
-Generate a hash and paste the printed line into the config:
+```toml
+default_provider = "local"        # or "google", "rust-oidc"
 
-```sh
-$ webshell passwd local:alice
-password for local:alice: ********
+[[local]]                         # one block per user
+user = "alice"
+password_hash = "$argon2id$..."   # or password = "...", exactly one of them
+# mfa_seed = "BASE32..."          # omit to set up by QR at first login
 
-[local_passwords]
-"local:alice" = "$argon2id$v=19$m=19456,t=2,p=1$...$..."
+[google]
+client_id = "....apps.googleusercontent.com"
+client_secret = "GOCSPX-..."
+
+[[google.user]]                   # one block per user
+user = "alice@gmail.com"
+require_mfa = false               # Google's own 2-Step Verification is enough
+
+[rust-oidc]
+issuer = "https://id.example.com/rust-oidc/<tenant id>/v2.0"
+client_id = "..."
+client_secret = "..."
+user = "alice@example.com"        # the one account let in
+# mfa_acr_values = ["2"]
 ```
 
-A value that **looks like a hash** — anything shaped `$id$...`, covering argon2,
-bcrypt (`$2a$`/`$2b$`/`$2y$`) and crypt(3) `$6$` — is only ever verified as a
-hash. There is no fallback to a plaintext comparison, so someone who can read
-the config cannot log in by typing the hash itself. A value that is *not* hash
-shaped is treated as a literal password, which is convenient for a first run and
-compared in constant time. Prefer hashes.
+| Key | Where | Default | Description |
+|---|---|---|---|
+| `default_provider` | top | first enabled of local, google, rust-oidc | Shown on the login page until a browser has logged in; after that the page opens on the method that worked there last. "Switch login method" under it offers the others. |
+| `enabled` | every block | `true` | `false` turns off that user, or the whole provider. It also ends their saved login sessions at the next start. |
+| `user` | every user | *(required)* | User name, Google address, or rust-oidc user name (UPN). Case does not matter. |
+| `password_hash` / `password` | `[[local]]` | *(one required)* | A hash from `webshell passwd`, or the password in the clear. |
+| `mfa_seed` | local and google users | *(none)* | base32 TOTP seed, at least 26 characters. Without one, the user sets up an authenticator by QR code at first login. |
+| `require_mfa` | local and google users | `true` | `false` asks for no code. For a local user that leaves only the password. |
+| `mfa_acr_values` | `[rust-oidc]` | `["2"]` | What counts as a second factor there; a sign-in whose `acr` is none of these is refused. |
+
+**Every login opens the same terminals**, with the same share links and display
+settings. Only the second factor and the remembered devices belong to one login.
+So list only people who may share a shell.
+
+A mistake in this file (a disabled default, both password keys, an unusable hash,
+a user listed twice) stops the server from starting, with the reason. `webshell
+validate` runs the same checks.
+
+#### Password hashes
+
+```sh
+$ webshell passwd alice
+password for local:alice: ********
+
+[[local]]
+user = "alice"
+password_hash = "$argon2id$v=19$m=19456,t=2,p=1$...$..."
+```
+
+argon2 and bcrypt (`$2a$`/`$2b$`/`$2y$`) hashes are accepted. A hash is only ever
+verified as a hash, and one put under `password` is refused, so someone who can
+read the file cannot log in by typing the hash itself.
+
+#### Set up at first login
+
+Until a user without an `mfa_seed` has logged in once, **whoever knows the
+password can enroll their own authenticator**. Log in soon after adding one.
+
+#### Configurations from before `authentication.toml`
+
+When the file does not exist, the older keys in `config.toml` still work:
+`[auth].users` (as `local:alice`, `google:you@gmail.com`), `[auth].login_methods`,
+`[google]`, `[mfa].required` and `[local_passwords]`. Having logins in both places
+is an error. To move over, write the blocks above and delete the old keys; existing
+authenticators and remembered devices carry on, because they belong to the same
+logins.
+
+One thing changes for these too: logins used to have separate terminals, and now
+share one set.
 
 ### Custom shell & environment
 
@@ -433,57 +488,65 @@ must be written above it.
 no internet dependency at login.
 
 ```toml
+# config.toml
 [network]
 bind = "127.0.0.1:8080"
 public_base_url = "https://shell.example.com"
 cookie_secure = true
 
 [auth]
-users = ["local:alice"]
-login_methods = ["local"]
 session_path = "sessions.toml"
 # secret_base64 is generated and persisted on first startup if omitted.
-
-[mfa]
-required = true
-
-[local_passwords]
-"local:alice" = "$argon2id$..."
 ```
 
-**Google sign-in only.** No password to manage; access is whoever you list.
-Remember this puts Google in your login path — if it or your network is down,
-you cannot get in.
+```toml
+# authentication.toml
+[[local]]
+user = "alice"
+password_hash = "$argon2id$..."
+```
+
+**Google or rust-oidc, with a local password as break-glass — recommended.** The
+local login still works when the other server, DNS or your certificate is having a
+bad day, and it opens the same terminals.
 
 ```toml
-[auth]
-users = ["google:alice@gmail.com", "google:bob@gmail.com"]
-login_methods = ["google"]
+# authentication.toml
+default_provider = "google"
 
 [google]
 client_id = "....apps.googleusercontent.com"
 client_secret = "GOCSPX-..."
+
+[[google.user]]
+user = "alice@gmail.com"
+
+[[local]]
+user = "alice"
+password_hash = "$argon2id$..."
 ```
 
-**Both — recommended.** Google for everyday use, a local password as
-break-glass for when Google, DNS or your certificate is having a bad day.
+### Setting up rust-oidc
 
-```toml
-[auth]
-users = ["google:alice@gmail.com", "local:alice"]
-login_methods = ["local", "google"]
-```
+1. In your rust-oidc tenant, create an application for webshell and a client secret.
+2. Add a redirect URI on the **web** platform, exactly:
+   `<public_base_url>/webshell/oauth/callback/rust-oidc`.
+3. Turn on **Assignment required** and assign yourself.
+4. Put the values into `[rust-oidc]`. The issuer uses the **tenant id**, not its
+   domain; if you get it wrong, the log names the right one.
 
-**A small team.** Each identity gets its own slots, scrollback and share links —
-but every shell runs as the **same OS account**, so they can read and delete each
-other's files. Fine for people who already trust each other; not a substitute for
-separate accounts.
+webshell asks for `acr_values=2` and refuses a sign-in that does not come back with
+it, so an account with no authenticator sets one up at rust-oidc first. A session
+rust-oidc already holds is accepted as it is, without another prompt. That also
+means logging out of webshell does not log you out of rust-oidc: the button signs
+you straight back in until that session ends.
 
-```toml
-[auth]
-users = ["google:alice@gmail.com", "google:bob@gmail.com", "google:carol@gmail.com"]
-login_methods = ["google"]
-```
+The issuer must be `https://`, except on localhost. It is only contacted when
+somebody uses that button, so while it is down the other logins still work.
+
+The account is remembered by its id at the first login. If the user is deleted and
+created again at rust-oidc, webshell refuses the new one until you remove its `sub`
+line from `enrollment.toml` and restart.
 
 ### Getting Google credentials
 
@@ -533,29 +596,28 @@ notice.
 
 #### If Google sign-in is your only method, plan the lockout
 
-With `login_methods = ["google"]` there is no other door. A revoked OAuth
-client, an expired secret, a DNS or network outage, or simply deleting yourself
-from **Test users** locks everyone out of the web UI at once. Nothing is lost —
-the config is a file on the host, and you fix it with shell access:
+With no other login enabled there is no other door, and the same goes for
+rust-oidc. A revoked OAuth client, an expired secret, a DNS or network outage, or
+simply deleting yourself from **Test users** locks everyone out of the web UI at
+once. Nothing is lost — the config is a file on the host, and you fix it with
+shell access:
 
 ```sh
 # on the host, as the account webshell runs as
-$EDITOR config.toml        # login_methods = ["local", "google"]
-                           # and make sure [local_passwords] has an entry
-webshell passwd local:alice   # prints an argon2id hash to paste in
+webshell passwd alice            # prints a [[local]] block to paste in
+$EDITOR authentication.toml
 webshell validate -c config.toml
 # restart the service
 ```
 
-Keeping `"local"` in `login_methods` permanently — with MFA on and a strong
-argon2id password — costs nothing and removes the failure mode entirely. If you
-do run Google-only, make sure you can still get a shell on the host by some
-other route.
+Keeping a `[[local]]` user permanently — with MFA on and a strong argon2id
+password — costs nothing and removes the failure mode entirely. If you do without
+one, make sure you can still get a shell on the host by some other route.
 
 ### TOTP MFA
 
-With `mfa.required = true`, an identity with no enrolled secret is sent through
-enrollment on its next login: scan the QR (or type the setup key) and submit a
+A login with `require_mfa` on (the default) and no `mfa_seed` is sent through
+enrollment the first time: scan the QR (or type the setup key) and submit a
 code. **The secret is only stored once a code proves the authenticator has it**,
 so an abandoned enrollment leaves nothing behind. Enrollment is per identity, so
 signing in with Google and with a local password gives you two separate entries.
@@ -576,7 +638,7 @@ logged as a warning naming the identity. Like the replay memory, it lives in the
 process.
 
 `[mfa].enrollment_path` is written by webshell, not you. It holds each identity's
-secret and the Google `sub` pinned on first login, and is created mode `0600`.
+secret and the issuer's account id pinned on first login, and is created mode `0600`.
 
 ### Remember this device
 
@@ -595,9 +657,10 @@ Some details worth knowing before turning it on:
 - **The window is absolute**, counted from when you ticked the box, and using the
   device never extends it. A sliding window would let a stolen cookie refresh its
   own lifetime indefinitely.
-- **Re-enrolling a TOTP secret revokes every device** for that identity. This is
+- **Changing the TOTP secret revokes every device** for that login, whether by
+  re-enrolling or by editing `mfa_seed`. This is
   also the recovery path: to un-trust everything for someone who lost their
-  authenticator, delete their `mfa_secret` line from `enrollment.toml`. Their
+  authenticator, delete their `mfa_secret` line from `enrollment.toml` and restart. Their
   devices stop working the moment the secret changes, with no second cleanup step.
 - **Turning `remember_device` back off revokes trust immediately** — an existing
   cookie stops being honoured, it does not merely stop being issued. The records
@@ -626,14 +689,8 @@ webshell run -c config.toml
 Run `webshell` as the unprivileged account whose shell you want. It refuses to
 start as root, and every slot — whoever signed in — runs as that account.
 
-It also refuses to start when no login method can work, rather than presenting a
-page nobody can get past:
-
-```
-invalid config: No login methods possible.
-  local:  needs "local" in login_methods and at least one local: user
-  google: needs "google" in login_methods, google_client_id, google_client_secret and public_base_url
-```
+It also refuses to start when nobody could log in, or when a login is configured in
+a way that cannot work, rather than presenting a page nobody can get past.
 
 ## Security notes
 
@@ -641,17 +698,19 @@ invalid config: No login methods possible.
   interactive — over plaintext HTTP both are exposed on the wire. Terminate TLS
   in front (tlsproxy/nginx/caddy) — or let webshell do it, see *Built-in TLS with Let's Encrypt* — set `[network].cookie_secure = true`, and
   restrict who can reach it.
-- **Protect the config file.** It holds the cookie key, the Google client secret
-  and every local password hash. Keep it `0600`; webshell writes
+- **Protect the config files.** `config.toml` holds the cookie key;
+  `authentication.toml` holds client secrets, password hashes and any `mfa_seed`.
+  Keep both `0600`; webshell writes
   `enrollment.toml` and configured session stores that way itself.
-- **`local:` passwords are not system passwords.** They are webshell's own, and
+- **Local passwords are not system passwords.** They are webshell's own, and
   their hashes live in a file owned by the account being protected rather than in
   root-only `/etc/shadow`. Use hashes, not plaintext, and pair them with MFA.
-- **One OS account.** Multiple identities mean separate workspaces, not separate
-  privileges — everyone who can log in gets a shell as the process owner.
+- **One OS account.** Everyone who can log in gets a shell as the process owner, and
+  the same terminals as everyone else.
 - **Session persistence is opt-in login persistence, not PTY persistence.** Set
   `[auth].session_path` to keep meaningful login state across restarts:
-  authenticated sessions, MFA-pending sessions and in-progress Google flows.
+  authenticated sessions, MFA-pending sessions and in-progress Google or rust-oidc
+  flows.
   Anonymous login-page CSRF sessions stay memory-only and bounded. Running
   shells still live in the webshell process, so a webshell restart drops
   terminal processes even though the browser login can survive.

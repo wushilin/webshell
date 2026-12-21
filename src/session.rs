@@ -30,13 +30,16 @@ const MAX_SESSIONS: usize = 10_000;
 pub struct Session {
     pub authenticated: bool,
     pub mfa_pending: bool,
-    /// The login identity (`google:you@example.com`) once known. Terminal
-    /// pools and share grants key off this, so each identity gets its own
-    /// slots even though every shell runs as the same OS account.
+    /// The login identity (`google:you@example.com`) once known. It
+    /// decides the second factor and the trusted devices; terminals and share
+    /// links are common to every login.
     pub username: String,
     /// In-flight OIDC login. Held here rather than in a shared map because the
     /// session cookie is what proves a callback belongs to this browser.
     pub oauth: Option<crate::oidc::Flow>,
+    /// The key an authenticator is being set up with, so a reload shows the one
+    /// already scanned. In memory only: an unfinished key never reaches disk.
+    setup_seed: Option<String>,
     /// Synchronizer token embedded in forms and required on the WebSocket.
     pub csrf: String,
     created: Instant,
@@ -124,6 +127,7 @@ impl SessionStore {
                         mfa_pending: d.mfa_pending,
                         username: d.username,
                         oauth: d.oauth,
+                        setup_seed: None,
                         csrf: d.csrf,
                         created,
                         created_unix: d.created_unix,
@@ -145,6 +149,7 @@ impl SessionStore {
             mfa_pending: false,
             username: String::new(),
             oauth: None,
+            setup_seed: None,
             csrf: random_token(24),
             created: Instant::now(),
             created_unix: now_unix(),
@@ -210,6 +215,7 @@ impl SessionStore {
                 authenticated: true,
                 mfa_pending: false,
                 oauth: None,
+                setup_seed: None,
                 username: username.to_string(),
                 csrf: random_token(24),
                 created: Instant::now(),
@@ -234,6 +240,7 @@ impl SessionStore {
                 authenticated: false,
                 mfa_pending: true,
                 oauth: None,
+                setup_seed: None,
                 username: username.to_string(),
                 csrf: random_token(24),
                 created: Instant::now(),
@@ -269,6 +276,17 @@ impl SessionStore {
         if let Some(session) = guard.get_mut(&session_key(id)) {
             session.oauth = flow;
             self.persist_locked(&guard);
+        }
+    }
+
+    /// This session's setup key, made on first use.
+    pub fn setup_seed(&self, id: &str) -> String {
+        match lock(&self.inner).get_mut(&session_key(id)) {
+            Some(session) => session
+                .setup_seed
+                .get_or_insert_with(crate::totp::generate_seed)
+                .clone(),
+            None => crate::totp::generate_seed(),
         }
     }
 

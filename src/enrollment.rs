@@ -35,12 +35,6 @@ pub struct Record {
     pub enrolled_at: Option<u64>,
 }
 
-impl Record {
-    pub fn enrolled(&self) -> bool {
-        self.mfa_secret.is_some()
-    }
-}
-
 /// One entry as it appears on disk. Flattened into a map in memory.
 #[derive(Deserialize, Serialize)]
 struct Entry {
@@ -209,7 +203,6 @@ mod tests {
         assert_eq!(r.sub.as_deref(), Some("sub-123"));
         assert_eq!(r.mfa_secret.as_deref(), Some("JBSWY3DP"));
         assert_eq!(r.enrolled_at, Some(1000));
-        assert!(r.enrolled());
     }
 
     #[test]

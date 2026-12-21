@@ -110,9 +110,13 @@ fn http_client() -> Client {
 }
 
 fn response_cookie(response: &reqwest::Response) -> String {
-    response.headers()[SET_COOKIE]
-        .to_str()
-        .unwrap()
+    response
+        .headers()
+        .get_all(SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .find(|v| v.starts_with("webshell_sid="))
+        .expect("session cookie")
         .split(';')
         .next()
         .unwrap()

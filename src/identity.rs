@@ -4,7 +4,7 @@
 //! provider prefix is load-bearing rather than decorative: the same email can
 //! name different people at different issuers (an Apple ID may *be* a Gmail
 //! address), so an unprefixed allowlist would let a weaker account stand in for
-//! a stronger one. Only Google is implemented today; the other names are
+//! a stronger one. Microsoft and Apple are not implemented; the names are
 //! recognised so a config written for them fails loudly instead of silently
 //! denying access.
 
@@ -15,11 +15,14 @@ use serde::{Deserialize, Serialize};
 
 /// Issuers the identity format knows about. Recognising a provider is not the
 /// same as supporting it — see `Provider::supported`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Provider {
-    /// A system account on this host, verified by its password.
+    /// An account webshell keeps itself, verified by its password.
     Local,
     Google,
+    /// A rust-oidc server. It does its own MFA.
+    RustOidc,
     Microsoft,
     Apple,
 }
@@ -29,12 +32,14 @@ impl Provider {
         match self {
             Provider::Local => "local",
             Provider::Google => "google",
+            Provider::RustOidc => "rust-oidc",
             Provider::Microsoft => "microsoft",
             Provider::Apple => "apple",
         }
     }
 
-    /// Whether webshell can actually authenticate against this issuer.
+    /// Whether an `[auth].users` entry may name this issuer. rust-oidc has
+    /// nowhere to be configured there, only in `authentication.toml`.
     pub fn supported(self) -> bool {
         matches!(self, Provider::Local | Provider::Google)
     }
@@ -43,6 +48,7 @@ impl Provider {
         match s {
             "local" => Some(Provider::Local),
             "google" => Some(Provider::Google),
+            "rust-oidc" => Some(Provider::RustOidc),
             "microsoft" => Some(Provider::Microsoft),
             "apple" => Some(Provider::Apple),
             _ => None,
@@ -100,7 +106,7 @@ impl FromStr for Identity {
         let Some(provider) = Provider::parse(&provider) else {
             return Err(format!(
                 "unknown provider {provider:?} in {s:?} — expected one of \
-                 local, google, microsoft, apple"
+                 local, google, rust-oidc, microsoft, apple"
             ));
         };
         if subject.trim().is_empty() {
@@ -138,8 +144,8 @@ pub fn validate(users: &[Identity]) -> anyhow::Result<()> {
     for user in users {
         if !user.provider().supported() {
             anyhow::bail!(
-                "user {user} uses provider {:?}, which is recognised but not \
-                 implemented yet; only google works today",
+                "user {user}: provider {:?} cannot be used in auth.users, only \
+                 local and google (rust-oidc is set up in authentication.toml)",
                 user.provider().as_str()
             );
         }

@@ -53,6 +53,20 @@ pub fn valid_seed(seed: &str) -> bool {
     decode_base32(seed).is_some_and(|bytes| bytes.len() >= 16)
 }
 
+/// A number that identifies a seed without revealing it, the same however the
+/// seed is spaced or capitalised. Bit 62 is always set, so it can never equal
+/// the enrollment times it stands in for, and bit 63 never, so it fits TOML's
+/// signed integers.
+pub fn stamp(seed: &str) -> u64 {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"webshell/mfa-seed/v1");
+    hasher.update(decode_base32(seed).unwrap_or_default());
+    let digest = hasher.finalize();
+    let n = u64::from_be_bytes(digest[..8].try_into().expect("8 bytes"));
+    (n >> 1) | (1 << 62)
+}
+
 fn code_at(seed: &str, counter: u64) -> Option<String> {
     let key = decode_base32(seed)?;
     let mut mac = Hmac::<Sha1>::new_from_slice(&key).ok()?;
@@ -167,6 +181,17 @@ mod tests {
     fn base32_round_trip() {
         let raw = b"12345678901234567890";
         assert_eq!(decode_base32(&encode_base32(raw)).unwrap(), raw);
+    }
+
+    #[test]
+    fn a_stamp_follows_the_seed_and_not_its_spelling() {
+        let seed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        assert_eq!(
+            stamp(seed),
+            stamp("gezd gnbv gy3t qojq gezd gnbv gy3t qojq")
+        );
+        assert_ne!(stamp(seed), stamp("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"));
+        assert!(i64::try_from(stamp(seed)).is_ok_and(|n| n >= 1 << 62));
     }
 
     #[test]
