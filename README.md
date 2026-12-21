@@ -15,6 +15,33 @@ See https://github.com/wushilin/tlsproxy_rs
 
 You can proxy /webshell to this service by reverse proxy, or simply using SNI host.example.com to do TLS -> Plaintext to this service. Both OK.
 
+### Trusted proxies and client IPs
+
+To accept PROXY protocol v1/v2 (including a PROXY preamble before built-in TLS),
+explicitly allow the immediate proxy addresses. Individual IPs and CIDRs are
+accepted:
+
+```toml
+[network]
+trusted_proxies = ["127.0.0.1", "::1", "10.20.0.0/16"]
+```
+
+With this configured, webshell uses the address in a valid PROXY header first,
+then a forwarding header from that trusted peer, then the TCP peer address.
+Forwarding headers are checked in this order: `X-Forwarded-For`, `X-Real-IP`,
+`Forwarded` (RFC 7239), `X-Client-IP`, `X-Cluster-Client-IP`, `True-Client-IP`,
+`CF-Connecting-IP`, `Fastly-Client-IP`, `X-Original-Forwarded-For`. In a list,
+the first address is used, so have your proxy overwrite these headers rather
+than append to what the client sent.
+
+Nothing is trusted by default, including `127.0.0.1`. Forwarding headers from
+an unlisted peer are ignored, and a connection from one that starts with a
+PROXY header is rejected. Both log a warning naming the peer, at most once
+every 10 minutes per peer. PROXY protocol has no
+cryptographic sender signature; its optional v2 CRC32C is a corruption check,
+not authentication, so do not expose this listener directly to untrusted
+clients while the allowlist contains a reachable proxy range.
+
 ## Quick start (no config)
 
 To try it out or share a shell quickly, `webshell simple` needs no config file,
@@ -326,6 +353,7 @@ Every table and key is optional; a missing one falls back to the default.
 | | `allowed_origins` | *(empty)* | Extra WebSocket `Origin`s, on top of the request's own `Host`. |
 | | `strict_origin` | `false` | Accept only the listed origins, dropping the Host fallback. |
 | | `cookie_secure` | `false` | Mark the session cookie `Secure` and send HSTS. Implied by an `https://` `public_base_url`; **set `true` when served over HTTPS without one.** |
+| | `trusted_proxies` | *(empty)* | Immediate TCP proxy IPs/CIDRs allowed to send PROXY protocol v1/v2. They may also set forwarding headers such as `X-Forwarded-For`. Empty trusts nobody. |
 | `[auth]` | `users` | *(empty)* | The allowlist, as `provider:subject`. Nobody can log in while empty. |
 | | `login_methods` | `["local"]` | `"local"`, `"google"`, or both. |
 | | `session_ttl_secs` | `28800` | Login-session lifetime. |

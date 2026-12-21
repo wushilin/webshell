@@ -196,7 +196,12 @@ pub fn attach(config: &mut crate::config::Config, tls: Option<TlsConfig>) {
 /// Serve the app over TLS with an auto-managed Let's Encrypt certificate.
 /// Mirrors the plain-HTTP tail of `serve()`: runs forever, or exits with a
 /// startup error if the socket cannot be bound.
-pub async fn serve_https(app: axum::Router, bind: &str, tls: TlsConfig) {
+pub async fn serve_https(
+    app: axum::Router,
+    bind: &str,
+    tls: TlsConfig,
+    trusted_proxies: Vec<ipnet::IpNet>,
+) {
     use futures::StreamExt;
     use rustls_acme::caches::DirCache;
     use rustls_acme::futures_rustls::rustls::ServerConfig;
@@ -250,10 +255,13 @@ pub async fn serve_https(app: axum::Router, bind: &str, tls: TlsConfig) {
     });
 
     let listener = bind_443(bind);
+    if !trusted_proxies.is_empty() {
+        tracing::info!(trusted_proxies = ?trusted_proxies, "PROXY protocol enabled before TLS");
+    }
     axum_server::from_tcp(listener)
         .expect("adopting the TLS listener")
-        .acceptor(acceptor)
-        .serve(app.into_make_service())
+        .acceptor(crate::proxy::ProxyTlsAcceptor::new(trusted_proxies, acceptor))
+        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
         .await
         .unwrap();
 }

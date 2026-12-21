@@ -39,6 +39,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 axum-server = "0.8"
 rustls-acme = { version = "0.15", default-features = false, features = ["axum", "ring", "tls12", "webpki-roots"] }
 vt100 = "0.18"
+ipnet = "2"
 
 [dev-dependencies]
 tokio-tungstenite = "0.30"

@@ -6,6 +6,7 @@ mod identity;
 mod localauth;
 mod oidc;
 mod pty;
+mod proxy;
 mod session;
 mod share;
 mod terminals;
@@ -561,6 +562,7 @@ async fn serve(config: Config, config_path: std::path::PathBuf, simple: bool) {
     )));
     let bind = config.bind_addr.clone();
     let tls = config.tls.clone();
+    let trusted_proxies = config.trusted_proxies.clone();
 
     let state = AppState {
         config: Arc::new(config),
@@ -643,13 +645,14 @@ async fn serve(config: Config, config_path: std::path::PathBuf, simple: bool) {
             get(|| async { Redirect::to("/webshell/private/") }),
         )
         .layer(middleware::from_fn_with_state(state.clone(), hsts))
-        .with_state(state);
+        .with_state(state)
+        .layer(middleware::from_fn(log_request));
 
     if let Some(tls) = tls {
         // Simple mode has no config file and therefore no [certs]; only the
         // config-backed path can get here.
         tracing::info!("webshell listening on https://{}{BASE_PATH}/", tls.hostname);
-        certs::serve_https(app, &bind, tls).await;
+        certs::serve_https(app, &bind, tls, trusted_proxies).await;
         return;
     }
     let listener = tokio::net::TcpListener::bind(&bind)
@@ -661,7 +664,15 @@ async fn serve(config: Config, config_path: std::path::PathBuf, simple: bool) {
         println!("Web Shell listening on http://{bind}{BASE_PATH}/");
     }
     tracing::info!("webshell listening on http://{bind}{BASE_PATH}/");
-    axum::serve(listener, app).await.unwrap();
+    if !trusted_proxies.is_empty() {
+        tracing::info!(trusted_proxies = ?trusted_proxies, "PROXY protocol enabled for trusted peers");
+    }
+    axum_server::from_tcp(listener.into_std().unwrap())
+        .expect("adopting the HTTP listener")
+        .acceptor(proxy::ProxyAcceptor::new(trusted_proxies))
+        .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+        .await
+        .unwrap();
 }
 
 /// Zero-config local mode: read a single user and password from the
@@ -977,17 +988,36 @@ fn device_token(jar: &SignedCookieJar) -> Option<String> {
 
 /// Best-effort client address for the device listing. Display only — never
 /// compared, because a phone roaming between cell and wifi would otherwise
-/// un-trust itself. Proxy headers are attacker-settable, which is fine for a
-/// string that only ever gets shown back to its own owner.
+/// un-trust itself. Forwarded headers count only when the acceptor established
+/// that the immediate peer is a configured trusted proxy.
 fn client_ip(headers: &HeaderMap) -> String {
-    headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .or_else(|| headers.get("x-real-ip").and_then(|v| v.to_str().ok()))
-        .unwrap_or("")
-        .trim()
-        .to_string()
+    let internal = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    // The x-webshell-* headers are installed by the connection acceptor after
+    // it strips any client-supplied copies.
+    internal("x-webshell-proxy-ip")
+        .or_else(|| {
+            headers.get("x-webshell-forwarded-trusted")?;
+            proxy::forwarded_ip(headers).map(|ip| ip.to_string())
+        })
+        .or_else(|| internal("x-webshell-remote-ip"))
+        .unwrap_or_default()
+}
+
+/// Connection-derived address in the request log. The acceptor strips the
+/// internal headers from user input before this runs, so this remains safe for
+/// both direct connections and trusted proxy deployments.
+async fn log_request(request: Request, next: Next) -> Response {
+    let ip = client_ip(request.headers());
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    let response = next.run(request).await;
+    tracing::info!(client_ip = %ip, %method, %path, status = %response.status(), "request complete");
+    response
 }
 
 fn user_agent(headers: &HeaderMap) -> String {
