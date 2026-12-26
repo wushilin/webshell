@@ -1252,6 +1252,13 @@ async fn login_page(
             return Redirect::to("/webshell/mfa").into_response();
         }
     }
+    // A page that is about to expire is no use to anyone: start over, so a
+    // refreshed page gets a full half hour.
+    if let Some((id, session)) = current_session(&state, &jar) {
+        if session.remaining(state.sessions.ttl()) < Duration::from_secs(10 * 60) {
+            state.sessions.remove(&id);
+        }
+    }
     let (jar, id) = ensure_session(&state, jar);
     let csrf = state.sessions.get(&id).map(|s| s.csrf).unwrap_or_default();
     let nonce = config::random_token(16);
@@ -1264,7 +1271,7 @@ async fn login_page(
         .as_deref()
         .and_then(offered)
         .or_else(|| last.as_ref().and_then(|c| offered(c.value())));
-    let html = render_login(&state, &csrf, shown, "");
+    let html = render_login(&state, &csrf, &nonce, shown, "");
     (
         jar,
         html_headers(&state, &nonce, true, &headers),
@@ -1610,7 +1617,8 @@ async fn oauth_callback(
 }
 
 /// Re-render the login page with a message, still on the method that was being
-/// used. Used for every callback failure so
+/// used. It always carries a live session: when the old one has expired, a new
+/// one, so the next attempt can succeed instead of failing the same way. Used for every callback failure so
 /// the browser lands somewhere useful instead of on a bare status code.
 fn login_error(
     state: &AppState,
@@ -1619,17 +1627,20 @@ fn login_error(
     shown: Provider,
     message: &str,
 ) -> Response {
-    let csrf = current_session(state, jar)
-        .map(|(_, s)| s.csrf)
-        .unwrap_or_default();
+    let (jar, id) = match current_session(state, jar) {
+        Some((id, _)) => (jar.clone(), id),
+        None => ensure_session(state, jar.clone()),
+    };
+    let csrf = state.sessions.get(&id).map(|s| s.csrf).unwrap_or_default();
     let nonce = config::random_token(16);
     let html = render_login(
         state,
         &csrf,
+        &nonce,
         Some(shown),
         &format!("<p class=\"error\">{}</p>", html_escape(message)),
     );
-    (html_headers(state, &nonce, true, headers), Html(html)).into_response()
+    (jar, html_headers(state, &nonce, true, headers), Html(html)).into_response()
 }
 
 fn login_url(method: Provider) -> String {
@@ -1640,7 +1651,13 @@ fn login_url(method: Provider) -> String {
 /// under it opens a dialog to pick from. The dialog is a native popover and the
 /// choices are plain links, so none of this needs a script. A method that is
 /// not configured is absent from the page, not merely invisible in it.
-fn render_login(state: &AppState, csrf: &str, shown: Option<Provider>, error: &str) -> String {
+fn render_login(
+    state: &AppState,
+    csrf: &str,
+    nonce: &str,
+    shown: Option<Provider>,
+    error: &str,
+) -> String {
     let methods = &state.config.logins.methods;
     let shown = shown
         .filter(|m| methods.contains(m))
@@ -1700,9 +1717,17 @@ fn render_login(state: &AppState, csrf: &str, shown: Option<Provider>, error: &s
              popovertargetaction=\"hide\">Cancel</button></div>",
         );
     }
+    // Fetch a fresh page, and so a fresh session, a while before this one's
+    // ends. By address, not a reload: after a failed login this page is the
+    // answer to a POST.
+    let fresh = login_url(shown.unwrap_or(Provider::Local));
+    let refresh_after = session::PREAUTH_TTL.saturating_sub(Duration::from_secs(5 * 60));
     include_str!("../static/login.html")
         .replace("<!--METHODS-->", &html)
         .replace("<!--ERROR-->", error)
+        .replace("{{NONCE}}", &html_escape(nonce))
+        .replace("{{FRESH}}", &html_escape(&fresh))
+        .replace("{{REFRESH_MS}}", &refresh_after.as_millis().to_string())
 }
 
 fn method_icon(method: Provider) -> &'static str {
@@ -1848,8 +1873,7 @@ fn mfa_locked_out(
         let body = Json(serde_json::json!({ "error": message, "ended": true }));
         return (StatusCode::TOO_MANY_REQUESTS, jar, body).into_response();
     }
-    let page = login_error(state, &jar, headers, identity.provider(), &message);
-    (jar, page).into_response()
+    login_error(state, &jar, headers, identity.provider(), &message)
 }
 
 /// Per-identity replay guard, created on first use.
