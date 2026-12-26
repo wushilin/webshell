@@ -678,3 +678,82 @@ async fn a_completed_login_is_what_the_login_page_opens_on_next_time() {
     let gone = server.get("/login", remembered).await.body;
     assert!(gone.contains("start/rust-oidc") && !gone.contains(local));
 }
+
+#[tokio::test]
+async fn an_expired_login_page_fails_once_then_works() {
+    let server = TestServer::start(&format!("{LOCAL}{NO_MFA}")).await;
+    let page = server.get("/login", "").await;
+    let form = [("csrf", "stale"), ("username", "alice"), ("password", "pw")];
+
+    // As if the page sat open past its session's life: the server no longer
+    // knows the browser's session.
+    let expired = server
+        .post("/login/local", "webshell_sid=gone", &form)
+        .await;
+    assert!(expired.body.contains("expired"), "{}", expired.body);
+    assert_ne!(expired.cookie, "webshell_sid=gone", "a new session");
+    assert_ne!(expired.csrf(), page.csrf());
+    // After a failed login, a refresh goes to the page, not back to the POST.
+    assert!(expired
+        .body
+        .contains("data-fresh=\"/webshell/login?method=local\""));
+    assert!(
+        page.body.contains("data-refresh-after=\"1500000\""),
+        "25 minutes"
+    );
+
+    let form = [
+        ("csrf", expired.csrf()),
+        ("username", "alice".into()),
+        ("password", "pw".into()),
+    ];
+    let form: Vec<_> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    assert!(server
+        .post("/login/local", &expired.cookie, &form)
+        .await
+        .logged_in());
+}
+
+#[tokio::test]
+async fn a_login_page_close_to_expiry_is_replaced_by_a_fresh_one() {
+    let issuer = Issuer::start().await;
+    let config = format!("{LOCAL}{NO_MFA}{}", issuer.config());
+    let mut server = TestServer::start(&config).await;
+    // A sign-in begun at the issuer is saved to disk, which lets it be aged.
+    let (cookie, _) = server.begin().await;
+    assert_eq!(
+        server.get("/login", &cookie).await.cookie,
+        cookie,
+        "still young"
+    );
+
+    server.stop();
+    let path = server.dir.join("sessions.toml");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let aged: String = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|l| match l.starts_with("created_unix = ") {
+            true => format!("created_unix = {}\n", now - 25 * 60),
+            false => format!("{l}\n"),
+        })
+        .collect();
+    std::fs::write(&path, aged).unwrap();
+    server.restart_with(&config).await;
+
+    let fresh = server.get("/login?method=local", &cookie).await;
+    assert_ne!(fresh.cookie, cookie, "25 of 30 minutes gone: a new session");
+    let form = [
+        ("csrf", fresh.csrf()),
+        ("username", "alice".into()),
+        ("password", "pw".into()),
+    ];
+    let form: Vec<_> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    assert!(server
+        .post("/login/local", &fresh.cookie, &form)
+        .await
+        .logged_in());
+}

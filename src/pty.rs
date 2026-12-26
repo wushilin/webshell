@@ -792,8 +792,10 @@ mod tests {
         // Real time, generous bounds: the point is that the first tick is a
         // full period out rather than immediate, and that ticks keep coming.
         let period = Duration::from_millis(100);
-        let mut on = redraw_ticker(Some(period));
+        // Started first: the ticker's period is counted from its own creation,
+        // so a clock started after it could read short on a slow machine.
         let started = tokio::time::Instant::now();
+        let mut on = redraw_ticker(Some(period));
         next_redraw(&mut on).await;
         let first = started.elapsed();
         assert!(

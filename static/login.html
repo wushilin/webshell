@@ -60,11 +60,33 @@
     button:focus-visible, a:focus-visible { outline: 2px solid #4c8bf5; outline-offset: 2px; }
   </style>
 </head>
-<body>
+<body data-fresh="{{FRESH}}" data-refresh-after="{{REFRESH_MS}}">
   <div class="card">
     <h1>webshell</h1>
     <!--ERROR-->
     <!--METHODS-->
   </div>
+  <script nonce="{{NONCE}}">
+    // A login page's session lasts 30 minutes. Swap an idle one for a fresh
+    // page before then, so a form left open still works. Never while
+    // something has been typed: if this page is too old by then, the server
+    // answers the first attempt with a fresh one.
+    (function () {
+      const loaded = Date.now();
+      const typed = () => [...document.querySelectorAll("input:not([type=hidden])")]
+        .some((i) => i.value !== "");
+      const busy = () => typed() || document.querySelector(":popover-open");
+      function check() {
+        const old = Date.now() - loaded >= +document.body.dataset.refreshAfter;
+        if (old && !busy()) location.replace(document.body.dataset.fresh);
+      }
+      setInterval(check, 30000);
+      // A sleeping laptop or a background tab can miss the timer.
+      document.addEventListener("visibilitychange", check);
+      window.addEventListener("focus", check);
+      // Restored from the back-forward cache: its form may be long dead.
+      window.addEventListener("pageshow", (e) => { if (e.persisted) location.replace(document.body.dataset.fresh); });
+    })();
+  </script>
 </body>
 </html>

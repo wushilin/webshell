@@ -18,7 +18,7 @@ use crate::util::lock;
 /// form, and the failure looked like a dead button. Thirty still bounds the
 /// anonymous-session pool (which is capped by MAX_SESSIONS anyway) while
 /// comfortably covering a human fetching a code.
-const PREAUTH_TTL: Duration = Duration::from_secs(30 * 60);
+pub const PREAUTH_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// Hard ceiling on stored sessions, so a flood of anonymous requests cannot
 /// exhaust memory no matter the rate. Authenticated sessions are few (one user).
